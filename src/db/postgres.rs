@@ -134,6 +134,10 @@ impl DbDriver for PostgresDriver {
         })
     }
 
+    fn is_alive(&mut self) -> bool {
+        !self.client.is_closed()
+    }
+
     fn preview_sql(&self, table: &str) -> String {
         // Ağaçta `şema.ad` diye gösterilen tablolar (public dışı) için şemayı ayır.
         // Not: public'te adında nokta olan bir tablo varsa yanlış ayrılır; nadir bir durum.

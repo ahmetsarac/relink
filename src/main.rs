@@ -25,7 +25,7 @@ use gpui_platform::application;
 
 use crate::{
     connection::ConnectionConfig,
-    db::{QueryOutcome, ROW_LIMIT},
+    db::{QueryOutcome, ROW_LIMIT, pool::Pool},
     query_tab::QueryTab,
     sidebar::SidebarEvent,
 };
@@ -161,10 +161,11 @@ impl RootView {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let table_name = table.clone();
+        let pool = Pool::global(cx);
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    db::connect(&config).and_then(|mut driver| {
+                    pool.run(connection_id, &config, |driver| {
                         // Tablo adının nasıl tırnaklanacağını sürücü bilir (Postgres'te şema).
                         let sql = driver.preview_sql(&table_name);
                         driver.execute(&sql, ROW_LIMIT)
@@ -215,7 +216,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = cx.new(|cx| QueryTab::new(config, cx));
+        let query = cx.new(|cx| QueryTab::new(connection_id, config, cx));
         query.focus_handle(cx).focus(window, cx);
         let id = self.next_tab_id;
         self.next_tab_id += 1;

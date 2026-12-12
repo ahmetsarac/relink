@@ -1,3 +1,4 @@
+pub mod pool;
 pub mod postgres;
 pub mod sqlite;
 
@@ -96,6 +97,12 @@ pub trait DbDriver: Send {
 
     /// Ağaçta görünen bir tablo adı için "tablonun içeriğini getir" SQL'i. Adın nasıl
     /// tırnaklanacağını (ve şema içerip içermediğini) her sürücü kendisi bilir.
+    /// Bağlantı hâlâ kullanılabilir mi? Havuz, bir işlem hata verdiğinde bunu sorar:
+    /// bağlantı kopmuşsa yeniden bağlanıp işlemi bir kez daha dener.
+    fn is_alive(&mut self) -> bool {
+        true
+    }
+
     fn preview_sql(&self, table: &str) -> String {
         format!("SELECT * FROM {}", quote_identifier(table))
     }

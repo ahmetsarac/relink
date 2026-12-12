@@ -9,7 +9,8 @@ use gpui::{InteractiveElement, StatefulInteractiveElement};
 use crate::assets::icon;
 use crate::connection::ConnectionConfig;
 use crate::connection::DbKind;
-use crate::db::{self, ObjectKind};
+use crate::db::ObjectKind;
+use crate::db::pool::Pool;
 use crate::storage;
 use crate::theme;
 
@@ -217,10 +218,11 @@ impl Sidebar {
             return;
         };
         let config = node.config.clone();
+        let pool = Pool::global(cx);
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    db::connect(&config).and_then(|mut driver| driver.list_objects(kind))
+                    pool.run(id, &config, |driver| driver.list_objects(kind))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -272,6 +274,8 @@ impl Sidebar {
             return;
         };
         *node = ConnectionNode::new(id, config);
+        // Açık bağlantı eski ayarlarla kurulmuştu: kapat, bir sonraki işlem yenisini açar.
+        Pool::global(cx).forget(id);
         self.save();
         cx.notify();
     }
@@ -300,6 +304,7 @@ impl Sidebar {
     }
 
     fn remove_connection(&mut self, id: usize, cx: &mut Context<Self>) {
+        Pool::global(cx).forget(id);
         // Bağlantının Keychain'deki şifresi de gitsin; arkada sahipsiz kayıt kalmasın.
         if let Some(secret_id) = self
             .nodes

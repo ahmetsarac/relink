@@ -11,7 +11,8 @@ use crate::assets::icon;
 use crate::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::connection::ConnectionConfig;
 use crate::data_grid::DataGrid;
-use crate::db::{self, QueryOutcome, ROW_LIMIT};
+use crate::db::pool::Pool;
+use crate::db::{QueryOutcome, ROW_LIMIT};
 use crate::theme;
 
 enum Outcome {
@@ -24,6 +25,7 @@ enum Outcome {
 }
 
 pub struct QueryTab {
+    connection_id: usize,
     config: ConnectionConfig,
     editor: Entity<CodeEditor>,
     outcome: Outcome,
@@ -34,12 +36,13 @@ pub struct QueryTab {
 }
 
 impl QueryTab {
-    pub fn new(config: ConnectionConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(connection_id: usize, config: ConnectionConfig, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(CodeEditor::new);
         let subscription = cx.subscribe(&editor, |this, _editor, event, cx| match event {
             CodeEditorEvent::Run => this.run(cx),
         });
         Self {
+            connection_id,
             config,
             editor,
             outcome: Outcome::Empty,
@@ -60,13 +63,16 @@ impl QueryTab {
             return;
         };
         let config = self.config.clone();
+        let connection_id = self.connection_id;
+        let pool = Pool::global(cx);
         self.outcome = Outcome::Running;
         self.run_task = Some(cx.spawn(async move |this, cx| {
             let (result, elapsed) = cx
                 .background_spawn(async move {
                     let started = Instant::now();
-                    let result =
-                        db::connect(&config).and_then(|mut driver| driver.execute(&sql, ROW_LIMIT));
+                    let result = pool.run(connection_id, &config, |driver| {
+                        driver.execute(&sql, ROW_LIMIT)
+                    });
                     (result, started.elapsed())
                 })
                 .await;
