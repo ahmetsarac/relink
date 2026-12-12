@@ -1,7 +1,7 @@
 mod app_info;
 mod connection;
+mod db;
 mod sidebar;
-mod sqlite;
 mod storage;
 
 use sidebar::Sidebar;
@@ -40,25 +40,23 @@ impl RootView {
         let subscription = cx.subscribe(&sidebar, |this, _sidebar, event, cx| match event {
             SidebarEvent::ConnectionSelected(connection) => {
                 this.selected = Some(connection.clone());
-                if let Some(path) = connection.path.clone() {
-                    this.tables = TablesState::Loading;
-                    this.load_task = Some(cx.spawn(async move |this, cx| {
-                        let result = cx
-                            .background_spawn(async move { crate::sqlite::list_tables(&path) })
-                            .await;
-                        this.update(cx, |this, cx| {
-                            this.tables = match result {
-                                Ok(tables) => TablesState::Loaded(tables),
-                                Err(error) => TablesState::Failed(error.to_string()),
-                            };
-                            cx.notify();
+                this.tables = TablesState::Loading;
+                let config = connection.clone();
+                this.load_task = Some(cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            db::connect(&config).and_then(|mut driver| driver.list_tables())
                         })
-                        .ok();
-                    }));
-                } else {
-                    this.tables = TablesState::Idle;
-                    this.load_task = None;
-                }
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.tables = match result {
+                            Ok(tables) => TablesState::Loaded(tables),
+                            Err(error) => TablesState::Failed(error.to_string()),
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                }));
                 cx.notify();
             }
         });
