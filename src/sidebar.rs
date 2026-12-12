@@ -1,5 +1,7 @@
 use gpui::prelude::FluentBuilder;
-use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{
+    Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb,
+};
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
 use crate::connection::ConnectionConfig;
@@ -9,6 +11,12 @@ pub struct Sidebar {
     connections: Vec<ConnectionConfig>,
     selected: Option<usize>,
 }
+
+pub enum SidebarEvent {
+    ConnectionSelected(ConnectionConfig),
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new() -> Self {
@@ -47,9 +55,11 @@ impl Render for Sidebar {
                     .px_2()
                     .py_1()
                     .id(ix)
-                    .child(format!("{} ({:?})", connection.name, connection.kind))
+                    .child(format!("{} ({})", connection.name, connection.kind))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.selected = Some(ix);
+                        let connection = this.connections[ix].clone();
+                        cx.emit(SidebarEvent::ConnectionSelected(connection));
                         cx.notify();
                     }))
                     .cursor_pointer()
