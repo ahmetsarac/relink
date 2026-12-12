@@ -1,4 +1,5 @@
 mod app_info;
+mod assets;
 mod connection;
 mod db;
 mod new_connection_dialog;
@@ -209,22 +210,24 @@ impl Render for RootView {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    application().run(|cx: &mut App| {
-        text_input::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
+    application()
+        .with_assets(assets::Assets)
+        .run(|cx: &mut App| {
+            text_input::bind_keys(cx);
+            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(APP_NAME.into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some(APP_ID.to_string()),
                     ..Default::default()
-                }),
-                app_id: Some(APP_ID.to_string()),
-                ..Default::default()
-            },
-            |_, cx| cx.new(|cx| RootView::new(cx)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                |_, cx| cx.new(|cx| RootView::new(cx)),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

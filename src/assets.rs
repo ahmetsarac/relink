@@ -1,0 +1,49 @@
+//! Uygulamanın kendi dosyaları (şimdilik ikonlar).
+//!
+//! gpui bir dosyaya `svg().path("icons/table.svg")` gibi bir yolla eriştiğinde, bu yolu
+//! uygulamaya verilen `AssetSource`'a sorar. Biz dosyaları `include_bytes!` ile derleme
+//! anında programın İÇİNE gömüyoruz: çalışırken `assets/` klasörü yanında olmasa da çalışır.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, Result, SharedString};
+
+/// İkon yolları tek yerde dursun; yazım hatası derleme hatası olsun.
+pub mod icon {
+    pub const DATABASE: &str = "icons/database.svg";
+    pub const FOLDER: &str = "icons/folder.svg";
+    pub const TABLE: &str = "icons/table.svg";
+    pub const VIEW: &str = "icons/view.svg";
+    pub const INDEX: &str = "icons/index.svg";
+    pub const TRIGGER: &str = "icons/trigger.svg";
+}
+
+/// (yol, içerik) çiftleri. `include_bytes!` yolu bu kaynak dosyaya göre çözer.
+const FILES: &[(&str, &[u8])] = &[
+    (
+        icon::DATABASE,
+        include_bytes!("../assets/icons/database.svg"),
+    ),
+    (icon::FOLDER, include_bytes!("../assets/icons/folder.svg")),
+    (icon::TABLE, include_bytes!("../assets/icons/table.svg")),
+    (icon::VIEW, include_bytes!("../assets/icons/view.svg")),
+    (icon::INDEX, include_bytes!("../assets/icons/index.svg")),
+    (icon::TRIGGER, include_bytes!("../assets/icons/trigger.svg")),
+];
+
+pub struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let file = FILES.iter().find(|(file_path, _)| *file_path == path);
+        Ok(file.map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        Ok(FILES
+            .iter()
+            .filter(|(file_path, _)| file_path.starts_with(path))
+            .map(|(file_path, _)| SharedString::from(*file_path))
+            .collect())
+    }
+}

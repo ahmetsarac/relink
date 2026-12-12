@@ -1,11 +1,12 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, ElementId, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, Stateful,
-    Styled, Task, Window, anchored, deferred, div, px, rgb,
+    MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, Rgba,
+    Stateful, Styled, Task, Window, anchored, deferred, div, px, rgb, svg,
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
+use crate::assets::icon;
 use crate::connection::ConnectionConfig;
 use crate::connection::DbKind;
 use crate::db::{self, ObjectKind};
@@ -313,6 +314,7 @@ impl Sidebar {
                     format!("c{id}"),
                     0,
                     Some(node.expanded),
+                    (icon::DATABASE, rgb(0x75beff)),
                     format!("{} ({})", node.config.name, node.config.kind),
                     self.selected == Some(TreeKey::Connection(id)),
                 )
@@ -346,6 +348,7 @@ impl Sidebar {
                         format!("f{id}-{kind:?}"),
                         1,
                         Some(folder.expanded),
+                        (icon::FOLDER, rgb(0xd7a13a)),
                         label,
                         self.selected == Some(TreeKey::Folder(id, kind)),
                     )
@@ -374,6 +377,7 @@ impl Sidebar {
                                     format!("i{id}-{kind:?}-{ix}"),
                                     2,
                                     None,
+                                    item_icon(kind),
                                     name.clone(),
                                     self.selected == Some(TreeKey::Item(id, kind, ix)),
                                 )
@@ -451,6 +455,7 @@ fn tree_row(
     id: impl Into<ElementId>,
     depth: usize,
     expanded: Option<bool>,
+    (icon_path, icon_color): (&'static str, Rgba),
     label: String,
     selected: bool,
 ) -> Stateful<Div> {
@@ -478,13 +483,31 @@ fn tree_row(
                 .text_color(rgb(0x808080))
                 .child(chevron),
         )
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(icon_color),
+        )
         .child(div().truncate().child(label))
+}
+
+/// Bir klasörün içindeki nesnelerin ikonu ve rengi.
+fn item_icon(kind: ObjectKind) -> (&'static str, Rgba) {
+    match kind {
+        ObjectKind::Table => (icon::TABLE, rgb(0x75beff)),
+        ObjectKind::View => (icon::VIEW, rgb(0xd7a13a)),
+        ObjectKind::Index => (icon::INDEX, rgb(0xdcdcaa)),
+        ObjectKind::Trigger => (icon::TRIGGER, rgb(0xd7a13a)),
+    }
 }
 
 /// Tıklanamayan bilgi satırı: "Yükleniyor...", hata mesajı, "(boş)".
 fn message_row(depth: usize, text: &str, is_error: bool) -> AnyElement {
     div()
         .pl(px(8. + depth as f32 * INDENT + 14.))
+        // 14 = ok kutusu (10) + boşluk (4); ikonun bulunduğu yerden başlar.
         .pr_2()
         .py(px(2.))
         .text_color(if is_error {
