@@ -40,6 +40,20 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// Bir sorgudan en fazla bu kadar satır okunur. Grid virtualize olduğu için büyük tutabiliyoruz.
+pub const ROW_LIMIT: usize = 10_000;
+
+/// Bir SQL ifadesini çalıştırmanın sonucu.
+pub enum QueryOutcome {
+    /// SELECT gibi satır döndüren ifadeler. `truncated`: satır sınırına ulaşıldı, devamı var.
+    Rows {
+        result: QueryResult,
+        truncated: bool,
+    },
+    /// INSERT / UPDATE / DELETE / CREATE gibi ifadeler: etkilenen satır sayısı.
+    Affected(usize),
+}
+
 /// Ağaçta klasör olarak gösterilen nesne türleri.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -72,7 +86,8 @@ impl ObjectKind {
 pub trait DbDriver: Send {
     /// Verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
     fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError>;
-    fn query(&mut self, sql: &str) -> Result<QueryResult, DbError>;
+    /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
+    fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
 }
 
 /// Bağlantı ayarına göre doğru sürücüyü açar. UI yalnızca bu fonksiyonu ve

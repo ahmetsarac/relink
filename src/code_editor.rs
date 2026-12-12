@@ -1,0 +1,1196 @@
+//! Çok satırlı SQL editörü.
+//!
+//! `TextInput` (tek satır) ile aynı temel üzerine kurulu: durum + eylemler + işletim
+//! sistemi giriş arayüzü (`EntityInputHandler`) + metni kendisi çizen bir `Element`.
+//! Farkı: metin satırlara bölünür, her satır ayrı şekillendirilir (`shape_line`) ve alt
+//! alta çizilir. Solda satır numaraları, SQL anahtar sözcükleri renkli.
+
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, Rgba, ScrollHandle, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    Window, actions, div, fill, point, prelude::*, px, relative, size,
+};
+
+use crate::theme;
+
+actions!(
+    code_editor,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        SelectAll,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        Newline,
+        Indent,
+        Paste,
+        Copy,
+        Cut,
+        Run,
+    ]
+);
+
+const CONTEXT: &str = "CodeEditor";
+
+/// Uygulama açılırken bir kez çağrılır.
+pub fn bind_keys(cx: &mut App) {
+    let c = Some(CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("cmd-a", SelectAll, c),
+        KeyBinding::new("home", Home, c),
+        KeyBinding::new("end", End, c),
+        KeyBinding::new("cmd-left", Home, c),
+        KeyBinding::new("cmd-right", End, c),
+        KeyBinding::new("shift-home", SelectHome, c),
+        KeyBinding::new("shift-end", SelectEnd, c),
+        KeyBinding::new("cmd-shift-left", SelectHome, c),
+        KeyBinding::new("cmd-shift-right", SelectEnd, c),
+        KeyBinding::new("enter", Newline, c),
+        KeyBinding::new("tab", Indent, c),
+        KeyBinding::new("cmd-v", Paste, c),
+        KeyBinding::new("cmd-c", Copy, c),
+        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new("cmd-enter", Run, c),
+    ]);
+}
+
+pub enum CodeEditorEvent {
+    /// Kullanıcı ⌘↵ ile çalıştırmak istedi.
+    Run,
+}
+
+const FONT_SIZE: f32 = 13.;
+const LINE_HEIGHT: f32 = 20.;
+const GUTTER_WIDTH: f32 = 48.;
+const PADDING_Y: f32 = 8.;
+const INDENT: &str = "    ";
+const PLACEHOLDER: &str = "-- SQL yazın; ⌘↵ imleçteki ifadeyi (ya da seçimi) çalıştırır";
+
+pub struct CodeEditor {
+    focus_handle: FocusHandle,
+    content: String,
+    /// Seçili aralık (bayt). Boşsa yalnızca imleçtir.
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    /// IME ile henüz tamamlanmamış metin.
+    marked_range: Option<Range<usize>>,
+    scroll: ScrollHandle,
+    /// Son çizimden kalan yerleşim: fare konumunu harfe çevirmek, imleci görünür tutmak için.
+    layout: Option<EditorLayout>,
+    is_selecting: bool,
+}
+
+struct EditorLayout {
+    lines: Vec<ShapedLine>,
+    /// İlk satırın metninin sol üst köşesi (pencere koordinatı, çizildiği andaki kaydırmayla).
+    text_origin: Point<Pixels>,
+    /// Çizildiği andaki dikey kaydırma; `text_origin`'den çıkarınca kaydırmasız konum kalır.
+    scroll_y: Pixels,
+}
+
+impl EventEmitter<CodeEditorEvent> for CodeEditor {}
+
+impl CodeEditor {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            content: String::new(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            scroll: ScrollHandle::new(),
+            layout: None,
+            is_selecting: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn text(&self) -> &str {
+        &self.content
+    }
+
+    #[cfg(test)]
+    pub fn set_text(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
+        self.content = text.to_string();
+        self.selected_range = cursor..cursor;
+        cx.notify();
+    }
+
+    /// Çalıştırılacak SQL: seçim varsa seçim, yoksa imlecin bulunduğu ifade.
+    pub fn sql_to_run(&self) -> Option<String> {
+        let text = if self.selected_range.is_empty() {
+            let range = statement_at(&self.content, self.cursor_offset());
+            self.content[range].to_string()
+        } else {
+            self.content[self.selected_range.clone()].to_string()
+        };
+        let text = text.trim().trim_end_matches(';').trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
+    // ---- Satır yardımcıları ----
+
+    fn line_starts(&self) -> Vec<usize> {
+        std::iter::once(0)
+            .chain(self.content.match_indices('\n').map(|(ix, _)| ix + 1))
+            .collect()
+    }
+
+    /// Bayt konumunu (satır, satır içi bayt) çiftine çevirir.
+    fn line_col(&self, offset: usize) -> (usize, usize) {
+        let starts = self.line_starts();
+        let line = starts.partition_point(|start| *start <= offset) - 1;
+        (line, offset - starts[line])
+    }
+
+    fn line_range(&self, line: usize) -> Range<usize> {
+        let starts = self.line_starts();
+        let start = starts[line];
+        let end = starts
+            .get(line + 1)
+            .map(|next| next - 1)
+            .unwrap_or(self.content.len());
+        start..end
+    }
+
+    fn line_count(&self) -> usize {
+        self.content.matches('\n').count() + 1
+    }
+
+    // ---- İmleç / seçim ----
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if self.selection_reversed {
+            self.selected_range.start = offset
+        } else {
+            self.selected_range.end = offset
+        };
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.content[..offset]
+            .char_indices()
+            .next_back()
+            .map(|(ix, _)| ix)
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        self.content[offset..]
+            .chars()
+            .next()
+            .map(|ch| offset + ch.len_utf8())
+            .unwrap_or(self.content.len())
+    }
+
+    /// Bir satır yukarı/aşağı: aynı yatay konuma en yakın harf.
+    fn vertical_target(&self, delta: isize) -> usize {
+        let (line, col) = self.line_col(self.cursor_offset());
+        let target = line as isize + delta;
+        if target < 0 {
+            return 0;
+        }
+        let target = target as usize;
+        if target >= self.line_count() {
+            return self.content.len();
+        }
+        let range = self.line_range(target);
+        let col_in_target = match &self.layout {
+            Some(layout) if layout.lines.len() == self.line_count() => {
+                let x = layout.lines[line].x_for_index(col);
+                layout.lines[target].closest_index_for_x(x)
+            }
+            // Henüz çizilmediyse: aynı sütun (satır kısaysa sonu).
+            _ => col,
+        };
+        let mut offset = (range.start + col_in_target).min(range.end);
+        while !self.content.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    }
+
+    /// Fare konumu → bayt konumu.
+    fn index_for_position(&self, position: Point<Pixels>) -> usize {
+        let Some(layout) = &self.layout else {
+            return self.content.len();
+        };
+        if layout.lines.len() != self.line_count() {
+            return self.content.len();
+        }
+        let relative_y = position.y - layout.text_origin.y;
+        if relative_y < px(0.) {
+            return 0;
+        }
+        let line = (f32::from(relative_y) / LINE_HEIGHT) as usize;
+        if line >= layout.lines.len() {
+            return self.content.len();
+        }
+        let col = layout.lines[line].closest_index_for_x(position.x - layout.text_origin.x);
+        let range = self.line_range(line);
+        (range.start + col).min(range.end)
+    }
+
+    /// İmleç görünen alanın dışındaysa kaydırarak içeri alır.
+    fn ensure_cursor_visible(&self) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let viewport = self.scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return;
+        }
+        let (line, _) = self.line_col(self.cursor_offset());
+        let mut offset = self.scroll.offset();
+        let unscrolled_top = layout.text_origin.y - layout.scroll_y;
+        let cursor_top = unscrolled_top + offset.y + px(line as f32 * LINE_HEIGHT);
+        let cursor_bottom = cursor_top + px(LINE_HEIGHT);
+        if cursor_top < viewport.top() {
+            offset.y += viewport.top() - cursor_top;
+        } else if cursor_bottom > viewport.bottom() {
+            offset.y -= cursor_bottom - viewport.bottom() + px(PADDING_Y);
+        } else {
+            return;
+        }
+        offset.y = offset.y.min(px(0.));
+        self.scroll.set_offset(offset);
+    }
+
+    // ---- Eylemler ----
+
+    fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() {
+            self.previous_boundary(self.cursor_offset())
+        } else {
+            self.selected_range.start
+        };
+        self.move_to(target, cx);
+    }
+
+    fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.selected_range.is_empty() {
+            self.next_boundary(self.cursor_offset())
+        } else {
+            self.selected_range.end
+        };
+        self.move_to(target, cx);
+    }
+
+    fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.vertical_target(-1), cx);
+    }
+
+    fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.vertical_target(1), cx);
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.vertical_target(-1), cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.vertical_target(1), cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.line_col(self.cursor_offset());
+        self.move_to(self.line_range(line).start, cx);
+    }
+
+    fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.line_col(self.cursor_offset());
+        self.move_to(self.line_range(line).end, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.line_col(self.cursor_offset());
+        self.select_to(self.line_range(line).start, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.line_col(self.cursor_offset());
+        self.select_to(self.line_range(line).end, cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_boundary(self.cursor_offset());
+            if prev == self.cursor_offset() {
+                return;
+            }
+            self.select_to(prev, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = self.next_boundary(self.cursor_offset());
+            if next == self.cursor_offset() {
+                return;
+            }
+            self.select_to(next, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    /// Enter: yeni satır, bir önceki satırın girintisini koruyarak.
+    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.line_col(self.cursor_offset());
+        let indent: String = self.content[self.line_range(line)]
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .collect();
+        self.replace_text_in_range(None, &format!("\n{indent}"), window, cx);
+    }
+
+    fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, INDENT, window, cx);
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_text_in_range(None, &text.replace("\r\n", "\n"), window, cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx);
+        }
+    }
+
+    fn run(&mut self, _: &Run, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(CodeEditorEvent::Run);
+    }
+
+    // ---- Fare ----
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.is_selecting = true;
+        let offset = self.index_for_position(event.position);
+        if event.modifiers.shift {
+            self.select_to(offset, cx);
+        } else {
+            self.move_to(offset, cx);
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_selecting {
+            self.select_to(self.index_for_position(event.position), cx);
+        }
+    }
+
+    // ---- UTF-16 çevirileri (işletim sistemi konumları UTF-16 birimiyle verir) ----
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8 = 0;
+        let mut utf16 = 0;
+        for ch in self.content.chars() {
+            if utf16 >= offset {
+                break;
+            }
+            utf16 += ch.len_utf16();
+            utf8 += ch.len_utf8();
+        }
+        utf8
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let mut utf16 = 0;
+        let mut utf8 = 0;
+        for ch in self.content.chars() {
+            if utf8 >= offset {
+                break;
+            }
+            utf8 += ch.len_utf8();
+            utf16 += ch.len_utf16();
+        }
+        utf16
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range.start)..self.offset_from_utf16(range.end)
+    }
+}
+
+impl EntityInputHandler for CodeEditor {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.content[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.selected_range),
+            reversed: self.selection_reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.content.encode_utf16().count())
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked_range
+            .as_ref()
+            .map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range| self.range_from_utf16(range))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        self.content.replace_range(range.clone(), new_text);
+        let cursor = range.start + new_text.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range| self.range_from_utf16(range))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        self.content.replace_range(range.clone(), new_text);
+        self.marked_range =
+            (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        let insertion_utf16 = self.offset_to_utf16(range.start);
+        let inserted_len_utf16 = new_text.encode_utf16().count();
+        self.selected_range = new_selected_range_utf16
+            .map(|selected| {
+                self.range_from_utf16(
+                    &(insertion_utf16 + selected.start.min(inserted_len_utf16)
+                        ..insertion_utf16 + selected.end.min(inserted_len_utf16)),
+                )
+            })
+            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let range = self.range_from_utf16(&range_utf16);
+        let (line, col) = self.line_col(range.start);
+        let shaped = layout.lines.get(line)?;
+        let top = layout.text_origin.y + px(line as f32 * LINE_HEIGHT);
+        let left = layout.text_origin.x + shaped.x_for_index(col);
+        Some(Bounds::new(point(left, top), size(px(1.), px(LINE_HEIGHT))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        let index = self.index_for_position(point);
+        Some(self.offset_to_utf16(index))
+    }
+}
+
+impl Focusable for CodeEditor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CodeEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::indent))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::run))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .size_full()
+            .bg(theme::bg_sunken())
+            .font_family(theme::DATA_FONT)
+            .text_size(px(FONT_SIZE))
+            .line_height(px(LINE_HEIGHT))
+            .child(
+                div()
+                    .id("code-editor-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(CodeElement {
+                        editor: cx.entity(),
+                    }),
+            )
+    }
+}
+
+// ---- Çizim ----
+
+struct CodeElement {
+    editor: Entity<CodeEditor>,
+}
+
+struct Prepaint {
+    lines: Vec<ShapedLine>,
+    numbers: Vec<ShapedLine>,
+    selections: Vec<PaintQuad>,
+    cursor: Option<PaintQuad>,
+    text_origin: Point<Pixels>,
+}
+
+impl Element for CodeElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Prepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    /// Yükseklik = satır sayısı × satır yüksekliği. Kaydırma kabı buna göre kayar.
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let lines = self.editor.read(cx).line_count();
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = px(lines as f32 * LINE_HEIGHT + PADDING_Y * 2.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Prepaint {
+        let editor = self.editor.read(cx);
+        let style = window.text_style();
+        let font_size = px(FONT_SIZE);
+        let text_origin = point(
+            bounds.left() + px(GUTTER_WIDTH),
+            bounds.top() + px(PADDING_Y),
+        );
+        let (cursor_line, cursor_col) = editor.line_col(editor.cursor_offset());
+
+        let mut lines = Vec::new();
+        let mut numbers = Vec::new();
+        let starts = editor.line_starts();
+        for (ix, start) in starts.iter().enumerate() {
+            let end = starts
+                .get(ix + 1)
+                .map(|next| next - 1)
+                .unwrap_or(editor.content.len());
+            let text = &editor.content[*start..end];
+            let runs = highlight_runs(text, &style.font());
+            lines.push(window.text_system().shape_line(
+                SharedString::from(text.to_string()),
+                font_size,
+                &runs,
+                None,
+            ));
+
+            let number = (ix + 1).to_string();
+            let color = if ix == cursor_line {
+                theme::text_muted()
+            } else {
+                theme::text_faint()
+            };
+            numbers.push(window.text_system().shape_line(
+                SharedString::from(number.clone()),
+                font_size,
+                &[run(number.len(), &style.font(), color)],
+                None,
+            ));
+        }
+
+        // Boşken: soluk bir ipucu (gerçek içerik değil, yalnızca çizim).
+        if editor.content.is_empty() {
+            lines[0] = window.text_system().shape_line(
+                SharedString::from(PLACEHOLDER),
+                font_size,
+                &[run(
+                    PLACEHOLDER.len(),
+                    &style.font(),
+                    theme::syntax_comment(),
+                )],
+                None,
+            );
+        }
+
+        // Seçim: başlangıç ile bitiş arasındaki her satır için bir dikdörtgen.
+        let mut selections = Vec::new();
+        if !editor.selected_range.is_empty() {
+            let (start_line, start_col) = editor.line_col(editor.selected_range.start);
+            let (end_line, end_col) = editor.line_col(editor.selected_range.end);
+            for line in start_line..=end_line {
+                let shaped = &lines[line];
+                let from = if line == start_line {
+                    shaped.x_for_index(start_col)
+                } else {
+                    px(0.)
+                };
+                let to = if line == end_line {
+                    shaped.x_for_index(end_col)
+                } else {
+                    // Satır sonunu da seçili göster (yeni satır karakteri).
+                    shaped.width() + px(6.)
+                };
+                let top = text_origin.y + px(line as f32 * LINE_HEIGHT);
+                selections.push(fill(
+                    Bounds::from_corners(
+                        point(text_origin.x + from, top),
+                        point(text_origin.x + to, top + px(LINE_HEIGHT)),
+                    ),
+                    theme::text_selection(),
+                ));
+            }
+        }
+
+        let cursor = editor.selected_range.is_empty().then(|| {
+            let x = if editor.content.is_empty() {
+                px(0.)
+            } else {
+                lines[cursor_line].x_for_index(cursor_col)
+            };
+            fill(
+                Bounds::new(
+                    point(
+                        text_origin.x + x,
+                        text_origin.y + px(cursor_line as f32 * LINE_HEIGHT + 2.),
+                    ),
+                    size(px(2.), px(LINE_HEIGHT - 4.)),
+                ),
+                theme::accent(),
+            )
+        });
+
+        Prepaint {
+            lines,
+            numbers,
+            selections,
+            cursor,
+            text_origin,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        prepaint: &mut Prepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.editor.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.editor.clone()),
+            cx,
+        );
+
+        // Satır numarası şeridi.
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin,
+                size(px(GUTTER_WIDTH - 10.), bounds.size.height),
+            ),
+            theme::bg_app(),
+        ));
+
+        for selection in prepaint.selections.drain(..) {
+            window.paint_quad(selection);
+        }
+
+        let line_height = px(LINE_HEIGHT);
+        let origin = prepaint.text_origin;
+        for (ix, (line, number)) in prepaint.lines.iter().zip(&prepaint.numbers).enumerate() {
+            let y = origin.y + px(ix as f32 * LINE_HEIGHT);
+            // Numaralar sağa yaslı: şeridin sağ kenarından 18 px içeride biter.
+            let number_x = bounds.left() + px(GUTTER_WIDTH - 18.) - number.width();
+            number
+                .paint(
+                    point(number_x, y),
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
+            line.paint(
+                point(origin.x, y),
+                line_height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .ok();
+        }
+
+        if focus_handle.is_focused(window) {
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
+        }
+
+        let lines = std::mem::take(&mut prepaint.lines);
+        self.editor.update(cx, |editor, _| {
+            editor.layout = Some(EditorLayout {
+                lines,
+                text_origin: origin,
+                scroll_y: editor.scroll.offset().y,
+            });
+        });
+    }
+}
+
+fn run(len: usize, font: &gpui::Font, color: Rgba) -> TextRun {
+    TextRun {
+        len,
+        font: font.clone(),
+        color: color.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+// ---- SQL vurgulama ----
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Token {
+    Plain,
+    Keyword,
+    String,
+    Number,
+    Comment,
+}
+
+const KEYWORDS: &[&str] = &[
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "AS",
+    "ASC",
+    "AVG",
+    "BEGIN",
+    "BETWEEN",
+    "BLOB",
+    "BY",
+    "CASE",
+    "CHECK",
+    "COLUMN",
+    "COMMIT",
+    "COUNT",
+    "CREATE",
+    "CROSS",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXISTS",
+    "EXPLAIN",
+    "FALSE",
+    "FOREIGN",
+    "FROM",
+    "FULL",
+    "GROUP",
+    "HAVING",
+    "IF",
+    "IN",
+    "INDEX",
+    "INNER",
+    "INSERT",
+    "INTEGER",
+    "INTO",
+    "IS",
+    "JOIN",
+    "KEY",
+    "LEFT",
+    "LIKE",
+    "LIMIT",
+    "MAX",
+    "MIN",
+    "NOT",
+    "NULL",
+    "OFFSET",
+    "ON",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "PRAGMA",
+    "PRIMARY",
+    "REAL",
+    "RECURSIVE",
+    "REFERENCES",
+    "REPLACE",
+    "RIGHT",
+    "ROLLBACK",
+    "SELECT",
+    "SET",
+    "SUM",
+    "TABLE",
+    "TEXT",
+    "THEN",
+    "TRANSACTION",
+    "TRIGGER",
+    "TRUE",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "VALUES",
+    "VIEW",
+    "WHEN",
+    "WHERE",
+    "WITH",
+];
+
+/// Bir satırı (uzunluk, tür) parçalarına ayırır. Satır satır çalışır: çok satırlı
+/// string ve /* */ yorumları şimdilik vurgulanmaz.
+fn tokenize(line: &str) -> Vec<(usize, Token)> {
+    let mut out: Vec<(usize, Token)> = Vec::new();
+    let mut push = |len: usize, token: Token| {
+        if let Some(last) = out.last_mut().filter(|last| last.1 == token) {
+            last.0 += len;
+        } else if len > 0 {
+            out.push((len, token));
+        }
+    };
+    let mut rest = line;
+    while let Some(ch) = rest.chars().next() {
+        let (len, token) = if rest.starts_with("--") {
+            (rest.len(), Token::Comment)
+        } else if ch == '\'' || ch == '"' {
+            // Kapanan tırnağa kadar ('' kaçışı da dahil).
+            let mut end = rest.len();
+            let mut chars = rest.char_indices().skip(1).peekable();
+            while let Some((ix, c)) = chars.next() {
+                if c == ch {
+                    if chars.peek().map(|(_, next)| *next) == Some(ch) {
+                        chars.next();
+                        continue;
+                    }
+                    end = ix + c.len_utf8();
+                    break;
+                }
+            }
+            (end, Token::String)
+        } else if ch.is_ascii_digit() {
+            let len = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            (len, Token::Number)
+        } else if ch.is_alphabetic() || ch == '_' {
+            let len = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let word = rest[..len].to_ascii_uppercase();
+            let token = if KEYWORDS.binary_search(&word.as_str()).is_ok() {
+                Token::Keyword
+            } else {
+                Token::Plain
+            };
+            (len, token)
+        } else {
+            (ch.len_utf8(), Token::Plain)
+        };
+        push(len, token);
+        rest = &rest[len..];
+    }
+    out
+}
+
+fn highlight_runs(line: &str, font: &gpui::Font) -> Vec<TextRun> {
+    if line.is_empty() {
+        return vec![run(0, font, theme::text())];
+    }
+    tokenize(line)
+        .into_iter()
+        .map(|(len, token)| {
+            let mut font = font.clone();
+            let color = match token {
+                Token::Plain => theme::text(),
+                Token::Keyword => theme::syntax_keyword(),
+                Token::String => theme::syntax_string(),
+                Token::Number => theme::syntax_number(),
+                Token::Comment => {
+                    font.style = FontStyle::Italic;
+                    theme::syntax_comment()
+                }
+            };
+            run(len, &font, color)
+        })
+        .collect()
+}
+
+// ---- Hangi ifade çalıştırılacak? ----
+
+/// `cursor`'un içinde bulunduğu SQL ifadesinin aralığı. İfadeler `;` ile ayrılır;
+/// tırnak içindeki ve `--` yorumlarındaki `;` sayılmaz. İmleç iki ifade arasındaki
+/// boşluktaysa bir öncekini seçer.
+pub fn statement_at(text: &str, cursor: usize) -> Range<usize> {
+    let mut statements = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut in_comment = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((ix, ch)) = chars.next() {
+        if in_comment {
+            in_comment = ch != '\n';
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '-' if chars.peek().map(|(_, next)| *next) == Some('-') => in_comment = true,
+                ';' => {
+                    statements.push(start..ix + 1);
+                    start = ix + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    statements.push(start..text.len());
+
+    let is_blank = |range: &Range<usize>| {
+        text[range.clone()]
+            .lines()
+            .all(|line| line.trim().is_empty() || line.trim_start().starts_with("--"))
+            || text[range.clone()]
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .is_empty()
+    };
+    let ix = statements
+        .iter()
+        .position(|range| cursor <= range.end && cursor >= range.start)
+        .unwrap_or(statements.len() - 1);
+    // İmleç boş bir parçadaysa (örn. son `;`'den sonra) öncekine dön.
+    let ix = (0..=ix)
+        .rev()
+        .find(|ix| !is_blank(&statements[*ix]))
+        .unwrap_or(ix);
+    statements[ix].clone()
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn keywords_are_sorted() {
+        let mut sorted = KEYWORDS.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, KEYWORDS);
+    }
+
+    #[test]
+    fn picks_statement_under_cursor() {
+        let text = "SELECT 1;\nSELECT 'a;b' -- x;y\n  FROM t;\n\n";
+        let first = statement_at(text, 3);
+        assert_eq!(text[first].trim(), "SELECT 1;");
+        let second = statement_at(text, 15);
+        assert_eq!(text[second].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
+        // Sondaki boşlukta: son ifade.
+        let last = statement_at(text, text.len());
+        assert_eq!(text[last].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
+    }
+
+    #[test]
+    fn tokenizes_sql() {
+        let line = "select name, 'it''s' from t -- note";
+        let tokens = tokenize(line);
+        let kinds: Vec<Token> = tokens.iter().map(|(_, t)| *t).collect();
+        assert_eq!(
+            kinds,
+            [
+                Token::Keyword,
+                Token::Plain,
+                Token::String,
+                Token::Plain,
+                Token::Keyword,
+                Token::Plain,
+                Token::Comment
+            ]
+        );
+        // Parçalar satırın tamamını, eksiksiz kaplamalı.
+        assert_eq!(tokens.iter().map(|(len, _)| len).sum::<usize>(), line.len());
+    }
+}

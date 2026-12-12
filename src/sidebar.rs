@@ -1,8 +1,8 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, ElementId, EventEmitter, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, Rgba,
-    Stateful, Styled, Task, Window, anchored, deferred, div, px, rgb, svg,
+    AnyElement, AppContext, Context, Div, ElementId, EventEmitter, FontWeight, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render,
+    Rgba, Stateful, Styled, Task, Window, anchored, deferred, div, px, svg,
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
@@ -11,6 +11,7 @@ use crate::connection::ConnectionConfig;
 use crate::connection::DbKind;
 use crate::db::{self, ObjectKind};
 use crate::storage;
+use crate::theme;
 
 /// Bir klasörün içeriğinin yüklenme durumu.
 enum LoadState {
@@ -77,13 +78,19 @@ pub struct Sidebar {
 }
 
 pub enum SidebarEvent {
-    ConnectionSelected(ConnectionConfig),
     TableSelected {
+        connection_id: usize,
         config: ConnectionConfig,
         table: String,
     },
-    ConnectionRemoved,
+    ConnectionRemoved {
+        id: usize,
+    },
     AddConnectionRequested,
+    QueryEditorRequested {
+        id: usize,
+        config: ConnectionConfig,
+    },
     EditConnectionRequested {
         id: usize,
         config: ConnectionConfig,
@@ -161,8 +168,6 @@ impl Sidebar {
             return;
         };
         node.expanded = !node.expanded;
-        let config = node.config.clone();
-        cx.emit(SidebarEvent::ConnectionSelected(config));
         cx.notify();
     }
 
@@ -196,6 +201,7 @@ impl Sidebar {
                 });
             if let Some(table) = table {
                 cx.emit(SidebarEvent::TableSelected {
+                    connection_id: id,
                     config: node.config.clone(),
                     table,
                 });
@@ -297,7 +303,7 @@ impl Sidebar {
         self.nodes.retain(|node| node.id != id);
         self.selected = None;
         self.save();
-        cx.emit(SidebarEvent::ConnectionRemoved);
+        cx.emit(SidebarEvent::ConnectionRemoved { id });
         cx.notify();
     }
 
@@ -314,7 +320,7 @@ impl Sidebar {
                     format!("c{id}"),
                     0,
                     Some(node.expanded),
-                    (icon::DATABASE, rgb(0x75beff)),
+                    (icon::DATABASE, theme::icon_database()),
                     format!("{} ({})", node.config.name, node.config.kind),
                     self.selected == Some(TreeKey::Connection(id)),
                 )
@@ -348,7 +354,7 @@ impl Sidebar {
                         format!("f{id}-{kind:?}"),
                         1,
                         Some(folder.expanded),
-                        (icon::FOLDER, rgb(0xd7a13a)),
+                        (icon::FOLDER, theme::icon_folder()),
                         label,
                         self.selected == Some(TreeKey::Folder(id, kind)),
                     )
@@ -399,32 +405,54 @@ impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .w(px(250.))
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgb(0x252526))
-            .border_color(rgb(0x3c3c3c))
+            .overflow_hidden()
+            .bg(theme::bg_panel())
+            .border_color(theme::line())
             .border_r_1()
             .child(
                 div()
+                    .h(px(36.))
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
+                    .items_center()
                     .justify_between()
-                    .px_2()
+                    .pl_3()
+                    .pr_2()
+                    .text_color(theme::text_muted())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child("Bağlantılar")
                     .child(
                         div()
                             .id("add-connection")
-                            .px_1()
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
                             .cursor_pointer()
-                            .text_color(rgb(0x808080))
-                            .hover(|style| style.text_color(rgb(0xd4d4d4)))
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                             .child("+")
                             .on_click(cx.listener(|_this, _event, _window, cx| {
                                 cx.emit(SidebarEvent::AddConnectionRequested);
                             })),
                     ),
             )
-            .children(self.render_rows(cx))
+            // Satırlar ayrı bir kapta: başlık sabit kalır, ağaç uzarsa yalnızca bu kısım kayar.
+            .child(
+                div()
+                    .id("sidebar-tree")
+                    .flex_1()
+                    .px_1()
+                    .pb_2()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .children(self.render_rows(cx)),
+            )
             .when_some(
                 self.context_menu
                     .as_ref()
@@ -460,28 +488,36 @@ fn tree_row(
     selected: bool,
 ) -> Stateful<Div> {
     let chevron = match expanded {
-        Some(true) => "▾",
-        Some(false) => "▸",
-        None => "",
+        Some(true) => Some(icon::CHEVRON_DOWN),
+        Some(false) => Some(icon::CHEVRON_RIGHT),
+        None => None,
     };
     div()
         .id(id)
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
-        .pl(px(8. + depth as f32 * INDENT))
+        .gap_1p5()
+        .h(px(26.))
+        .rounded_md()
+        .pl(px(6. + depth as f32 * INDENT))
         .pr_2()
-        .py(px(2.))
         .cursor_pointer()
-        .when(selected, |row| row.bg(rgb(0x094771)))
-        .when(!selected, |row| row.hover(|style| style.bg(rgb(0x2a2d2e))))
+        .when(selected, |row| row.bg(theme::selection()))
+        .when(!selected, |row| row.hover(|style| style.bg(theme::hover())))
+        // Ok yoksa (yaprak satır) aynı genişlikte boş bir kutu: ikonlar hizalı kalsın.
         .child(
             div()
-                .w(px(10.))
+                .size(px(12.))
                 .flex_shrink_0()
-                .text_color(rgb(0x808080))
-                .child(chevron),
+                .when_some(chevron, |slot, path| {
+                    slot.child(
+                        svg()
+                            .path(path)
+                            .size(px(12.))
+                            .text_color(theme::text_muted()),
+                    )
+                }),
         )
         .child(
             svg()
@@ -496,24 +532,25 @@ fn tree_row(
 /// Bir klasörün içindeki nesnelerin ikonu ve rengi.
 fn item_icon(kind: ObjectKind) -> (&'static str, Rgba) {
     match kind {
-        ObjectKind::Table => (icon::TABLE, rgb(0x75beff)),
-        ObjectKind::View => (icon::VIEW, rgb(0xd7a13a)),
-        ObjectKind::Index => (icon::INDEX, rgb(0xdcdcaa)),
-        ObjectKind::Trigger => (icon::TRIGGER, rgb(0xd7a13a)),
+        ObjectKind::Table => (icon::TABLE, theme::icon_table()),
+        ObjectKind::View => (icon::VIEW, theme::icon_view()),
+        ObjectKind::Index => (icon::INDEX, theme::icon_index()),
+        ObjectKind::Trigger => (icon::TRIGGER, theme::icon_trigger()),
     }
 }
 
 /// Tıklanamayan bilgi satırı: "Yükleniyor...", hata mesajı, "(boş)".
 fn message_row(depth: usize, text: &str, is_error: bool) -> AnyElement {
     div()
-        .pl(px(8. + depth as f32 * INDENT + 14.))
-        // 14 = ok kutusu (10) + boşluk (4); ikonun bulunduğu yerden başlar.
+        // 18 = ok kutusu (12) + boşluk (6); ikonun bulunduğu yerden başlar.
+        .pl(px(6. + depth as f32 * INDENT + 18.))
         .pr_2()
-        .py(px(2.))
+        .py(px(4.))
+        .text_xs()
         .text_color(if is_error {
-            rgb(0xf48771)
+            theme::danger()
         } else {
-            rgb(0x808080)
+            theme::text_faint()
         })
         .child(text.to_string())
         .into_any_element()
@@ -522,18 +559,32 @@ fn message_row(depth: usize, text: &str, is_error: bool) -> AnyElement {
 fn render_context_menu(node_id: usize, cx: &Context<Sidebar>) -> Stateful<Div> {
     div()
         .id("connection-menu")
-        .min_w(px(160.))
-        .py_1()
-        .bg(rgb(0x252526))
+        .min_w(px(170.))
+        .p_1()
+        .bg(theme::bg_raised())
         .border_1()
-        .border_color(rgb(0x454545))
-        .rounded_md()
+        .border_color(theme::line_strong())
+        .rounded_lg()
         .shadow_lg()
         // Menünün dışına tıklanınca kapan.
         .on_mouse_down_out(cx.listener(|this, _event, _window, cx| {
             this.context_menu = None;
             cx.notify();
         }))
+        .child(
+            menu_item("menu-query", "Yeni SQL editörü", false).on_click(cx.listener(
+                move |this, _event, _window, cx| {
+                    this.context_menu = None;
+                    if let Some(node) = this.nodes.iter().find(|node| node.id == node_id) {
+                        cx.emit(SidebarEvent::QueryEditorRequested {
+                            id: node.id,
+                            config: node.config.clone(),
+                        });
+                    }
+                    cx.notify();
+                },
+            )),
+        )
         .child(
             menu_item("menu-edit", "Düzenle", false).on_click(cx.listener(
                 move |this, _event, _window, cx| {
@@ -560,10 +611,13 @@ fn render_context_menu(node_id: usize, cx: &Context<Sidebar>) -> Stateful<Div> {
 fn menu_item(id: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
+        .px_2()
+        .h(px(26.))
+        .flex()
+        .items_center()
+        .rounded_md()
         .cursor_pointer()
-        .when(danger, |item| item.text_color(rgb(0xf48771)))
-        .hover(|style| style.bg(rgb(0x094771)))
+        .when(danger, |item| item.text_color(theme::danger()))
+        .hover(|style| style.bg(theme::hover()))
         .child(label)
 }

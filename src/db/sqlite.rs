@@ -1,4 +1,4 @@
-use super::{DbDriver, DbError, ObjectKind, QueryResult, Value};
+use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
@@ -34,19 +34,35 @@ impl DbDriver for SqliteDriver {
         Ok(names)
     }
 
-    fn query(&mut self, sql: &str) -> Result<QueryResult, DbError> {
+    fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError> {
         let mut stmt = self.conn.prepare(sql)?;
+
+        // Sütunu olmayan ifade satır döndürmez (INSERT, UPDATE, CREATE...).
+        if stmt.column_count() == 0 {
+            let affected = stmt.execute([])?;
+            return Ok(QueryOutcome::Affected(affected));
+        }
+
         let columns: Vec<String> = stmt.column_names().map(|name| name.to_string()).collect();
         let mut rows = Vec::new();
+        let mut truncated = false;
         let mut result = stmt.query([])?;
         while let Some(row) = result.next()? {
+            if rows.len() == max_rows {
+                // Sınırdan sonra hâlâ satır var: dur ve bunu bildir.
+                truncated = true;
+                break;
+            }
             let mut values = Vec::new();
             for i in 0..columns.len() {
                 values.push(to_value(row.get_ref(i)?));
             }
             rows.push(values);
         }
-        Ok(QueryResult { columns, rows })
+        Ok(QueryOutcome::Rows {
+            result: QueryResult { columns, rows },
+            truncated,
+        })
     }
 }
 

@@ -1,12 +1,14 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, EventEmitter, Focusable, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, Render, Rgba, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, AppContext, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Rgba, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px, svg,
 };
 
+use crate::assets::icon;
 use crate::connection::{ConnectionConfig, DbKind};
 use crate::text_input::TextInput;
+use crate::theme;
 
 pub enum DialogEvent {
     Cancelled,
@@ -128,89 +130,176 @@ impl NewConnectionDialog {
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .child("Ad")
-            .child(self.name_input.clone())
-            .child(div().mt_2().child("Dosya"))
-            .child(
+            .gap_4()
+            .child(field("Ad", self.name_input.clone()))
+            .child(field(
+                "Veritabanı dosyası",
                 div()
                     .flex()
                     .flex_row()
                     .gap_2()
                     .child(div().flex_1().child(self.path_input.clone()))
                     .child(
-                        button("pick-file", "📁")
+                        icon_button("pick-file", icon::FOLDER)
                             .on_click(cx.listener(|this, _event, _window, cx| this.pick_file(cx))),
                     ),
-            )
+            ))
             .into_any_element()
     }
 
     fn render_kind_choice(&self, cx: &Context<Self>) -> AnyElement {
-        let kinds = [DbKind::Sqlite, DbKind::Postgres, DbKind::MySql];
+        let kinds = [
+            (DbKind::Sqlite, "Bilgisayarındaki bir .db dosyası"),
+            (DbKind::Postgres, "Sunucudaki bir PostgreSQL veritabanı"),
+            (DbKind::MySql, "Sunucudaki bir MySQL veritabanı"),
+        ];
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(kinds.into_iter().enumerate().map(|(ix, kind)| {
-                let enabled = matches!(kind, DbKind::Sqlite);
-                div()
-                    .id(("kind", ix))
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(0x3c3c3c))
-                    .child(kind.to_string())
-                    .when(!enabled, |card| {
-                        card.text_color(rgb(0x6a6a6a)).child("yakında")
-                    })
-                    .when(enabled, |card| {
-                        card.cursor_pointer()
-                            .hover(|style| style.bg(rgb(0x2a2d2e)))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.step = Step::Form(kind.clone());
-                                // Form açılınca ilk kutuya odaklan, kullanıcı hemen yazabilsin.
-                                this.name_input.focus_handle(cx).focus(window, cx);
-                                cx.notify();
-                            }))
-                    })
-            }))
+            .children(
+                kinds
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (kind, description))| {
+                        let enabled = matches!(kind, DbKind::Sqlite);
+                        div()
+                            .id(("kind", ix))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px_3()
+                            .py_2p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme::line())
+                            .bg(theme::bg_panel())
+                            .child(
+                                svg()
+                                    .path(icon::DATABASE)
+                                    .size(px(20.))
+                                    .flex_shrink_0()
+                                    .text_color(if enabled {
+                                        theme::icon_database()
+                                    } else {
+                                        theme::text_faint()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(kind.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(description),
+                                    ),
+                            )
+                            .when(!enabled, |card| {
+                                card.text_color(theme::text_faint()).child(
+                                    div()
+                                        .px_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(theme::line())
+                                        .text_xs()
+                                        .child("yakında"),
+                                )
+                            })
+                            .when(enabled, |card| {
+                                card.cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(theme::hover()).border_color(theme::line_strong())
+                                    })
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        this.step = Step::Form(kind.clone());
+                                        // Form açılınca ilk kutuya odaklan, kullanıcı hemen yazabilsin.
+                                        this.name_input.focus_handle(cx).focus(window, cx);
+                                        cx.notify();
+                                    }))
+                            })
+                    }),
+            )
             .into_any_element()
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    styled_button(id, label, rgb(0x3c3c3c), rgb(0x4a4a4a))
+/// Etiket + altında alan.
+fn field(label: &'static str, input: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_muted())
+                .child(label),
+        )
+        .child(input)
 }
 
-/// Ana eylem butonu (Kaydet gibi): mavi.
+/// İkincil buton: sade, zeminle uyumlu.
+fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    styled_button(id, theme::bg_panel(), theme::hover())
+        .border_1()
+        .border_color(theme::line_strong())
+        .child(label)
+}
+
+/// Ana eylem butonu (Kaydet gibi): amber, koyu yazı.
 fn primary_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    styled_button(id, label, rgb(0x0e639c), rgb(0x1177bb))
+    styled_button(id, theme::accent(), theme::accent_hover())
+        .text_color(theme::text_on_accent())
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+/// Kare, yalnızca ikonlu buton (dosya seçici gibi).
+fn icon_button(id: &'static str, icon_path: &'static str) -> Stateful<Div> {
+    styled_button(id, theme::bg_panel(), theme::hover())
+        .w(px(30.))
+        .px_0()
+        .justify_center()
+        .border_1()
+        .border_color(theme::line_strong())
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(15.))
+                .text_color(theme::text_muted()),
+        )
 }
 
 /// gpui bir elemana yalnızca BİR hover stili verilmesine izin verir; bu yüzden renkleri
 /// parametre olarak alıp hover'ı tek yerde kuruyoruz.
-fn styled_button(id: &'static str, label: &'static str, bg: Rgba, hover_bg: Rgba) -> Stateful<Div> {
+fn styled_button(id: &'static str, bg: Rgba, hover_bg: Rgba) -> Stateful<Div> {
     div()
         .id(id)
-        .px_3()
-        .py_1()
+        .h(px(30.))
+        .px_4()
+        .flex()
+        .items_center()
         .rounded_md()
         .bg(bg)
         .cursor_pointer()
         .hover(move |style| style.bg(hover_bg))
-        .child(label)
 }
 
 impl Render for NewConnectionDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = self.editing.is_some();
         let title = match &self.step {
-            Step::ChooseKind => "Yeni bağlantı: tür seçin".to_string(),
+            Step::ChooseKind => "Yeni bağlantı".to_string(),
             Step::Form(kind) if editing => format!("{kind} bağlantısını düzenle"),
             Step::Form(kind) => format!("Yeni {kind} bağlantısı"),
         };
@@ -219,28 +308,47 @@ impl Render for NewConnectionDialog {
             Step::ChooseKind => self.render_kind_choice(cx),
             Step::Form(DbKind::Sqlite) => self.render_sqlite_form(cx),
             Step::Form(kind) => div()
-                .text_color(rgb(0x808080))
+                .text_color(theme::text_muted())
                 .child(format!("{kind} bağlantı formu henüz hazır değil."))
                 .into_any_element(),
+        };
+
+        let subtitle = match &self.step {
+            Step::ChooseKind => "Hangi veritabanına bağlanmak istiyorsun?",
+            Step::Form(_) if editing => "Değişiklikler kaydedilince bağlantı yeniden açılır.",
+            Step::Form(_) => "Bağlantıya bir ad ver ve veritabanı dosyasını seç.",
         };
 
         let in_form = matches!(self.step, Step::Form(_));
         let can_save = matches!(self.step, Step::Form(DbKind::Sqlite));
 
         div()
-            .w(px(420.))
+            .w(px(460.))
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(rgb(0x252526))
+            .gap_5()
+            .p_5()
+            .bg(theme::bg_raised())
             .border_1()
-            .border_color(rgb(0x3c3c3c))
-            .rounded_md()
-            .child(title)
+            .border_color(theme::line_strong())
+            .rounded_lg()
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(div().text_color(theme::text_muted()).child(subtitle)),
+            )
             .child(body)
             .when_some(self.error.clone(), |dialog, error| {
-                dialog.child(div().text_color(rgb(0xf48771)).child(error))
+                dialog.child(div().text_xs().text_color(theme::danger()).child(error))
             })
             .child(
                 div()

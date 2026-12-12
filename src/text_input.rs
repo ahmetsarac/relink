@@ -8,12 +8,13 @@
 
 use std::ops::Range;
 
+use crate::theme;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    point, prelude::*, px, relative, size,
 };
 
 actions!(
@@ -570,7 +571,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(0x6a6a6a).into())
+            (input.placeholder.clone(), theme::text_faint().into())
         } else {
             (content, style.color)
         };
@@ -624,7 +625,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0xaeafad),
+                    theme::accent(),
                 )),
             )
         } else {
@@ -640,7 +641,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x264f78ff),
+                    theme::text_selection(),
                 )),
                 None,
             )
@@ -722,18 +723,18 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(28.))
+            .h(px(30.))
             .px_2()
             .flex()
             .items_center()
             .overflow_hidden()
             .rounded_md()
-            .bg(rgb(0x1e1e1e))
+            .bg(theme::bg_sunken())
             .border_1()
             .border_color(if focused {
-                rgb(0x007fd4)
+                theme::accent()
             } else {
-                rgb(0x3c3c3c)
+                theme::line()
             })
             .child(TextElement { input: cx.entity() })
     }
