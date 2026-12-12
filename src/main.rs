@@ -8,8 +8,8 @@ use sidebar::Sidebar;
 
 use app_info::{APP_ID, APP_NAME, APP_VERSION};
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Subscription, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, Entity, Subscription, Task, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -28,6 +28,8 @@ struct RootView {
     selected: Option<ConnectionConfig>,
     _subscriptions: Vec<Subscription>,
     tables: TablesState,
+    /// Devam eden tablo yükleme görevi. Yeni bir görev yazıldığında eskisi silinir ve iptal olur.
+    load_task: Option<Task<()>>,
 }
 
 impl RootView {
@@ -40,7 +42,7 @@ impl RootView {
                 this.selected = Some(connection.clone());
                 if let Some(path) = connection.path.clone() {
                     this.tables = TablesState::Loading;
-                    cx.spawn(async move |this, cx| {
+                    this.load_task = Some(cx.spawn(async move |this, cx| {
                         let result = cx
                             .background_spawn(async move { crate::sqlite::list_tables(&path) })
                             .await;
@@ -52,10 +54,10 @@ impl RootView {
                             cx.notify();
                         })
                         .ok();
-                    })
-                    .detach();
+                    }));
                 } else {
                     this.tables = TablesState::Idle;
+                    this.load_task = None;
                 }
                 cx.notify();
             }
@@ -66,6 +68,7 @@ impl RootView {
             selected: None,
             _subscriptions: vec![subscription],
             tables: TablesState::Idle,
+            load_task: None,
         }
     }
 
