@@ -1,0 +1,62 @@
+use gpui::prelude::FluentBuilder;
+use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div, px, rgb};
+use gpui::{InteractiveElement, StatefulInteractiveElement};
+
+use crate::connection::ConnectionConfig;
+use crate::connection::DbKind;
+
+pub struct Sidebar {
+    connections: Vec<ConnectionConfig>,
+    selected: Option<usize>,
+}
+
+impl Sidebar {
+    pub fn new() -> Self {
+        let connections: Vec<ConnectionConfig> = vec![
+            ConnectionConfig {
+                name: String::from("local postgres"),
+                kind: DbKind::Postgres,
+            },
+            ConnectionConfig {
+                name: String::from("local mysql"),
+                kind: DbKind::MySql,
+            },
+            ConnectionConfig {
+                name: String::from("local sqlite"),
+                kind: DbKind::Sqlite,
+            },
+        ];
+        Self {
+            connections,
+            selected: None,
+        }
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(250.))
+            .bg(rgb(0x252526))
+            .border_color(rgb(0x3c3c3c))
+            .border_r_1()
+            .child(div().px_2().child("Bağlantılar"))
+            .children(self.connections.iter().enumerate().map(|(ix, connection)| {
+                let is_selected = self.selected == Some(ix);
+                div()
+                    .px_2()
+                    .py_1()
+                    .id(ix)
+                    .child(format!("{} ({:?})", connection.name, connection.kind))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.selected = Some(ix);
+                        cx.notify();
+                    }))
+                    .cursor_pointer()
+                    .when(is_selected, |row| row.bg(rgb(0x094771)))
+                    .when(!is_selected, |row| {
+                        row.hover(|style| style.bg(rgb(0x2a2d2e)))
+                    })
+            }))
+    }
+}
