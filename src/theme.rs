@@ -79,6 +79,10 @@ pub fn text_selection() -> Rgba {
     rgba(0xf0b45347)
 }
 
+pub fn success() -> Rgba {
+    rgb(0x7fd1a8)
+}
+
 pub fn danger() -> Rgba {
     rgb(0xf2777a)
 }

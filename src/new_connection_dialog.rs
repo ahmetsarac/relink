@@ -2,11 +2,13 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, EventEmitter, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Rgba, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, svg,
+    StatefulInteractiveElement, Styled, Task, Window, div, px, svg,
 };
 
 use crate::assets::icon;
 use crate::connection::{ConnectionConfig, DbKind};
+use crate::db::{self, QueryOutcome};
+use crate::secrets;
 use crate::text_input::TextInput;
 use crate::theme;
 
@@ -21,72 +23,249 @@ enum Step {
     Form(DbKind),
 }
 
+/// "Bağlantıyı test et" düğmesinin sonucu.
+enum TestState {
+    Idle,
+    Running,
+    Succeeded(String),
+    Failed(String),
+}
+
 pub struct NewConnectionDialog {
     step: Step,
     name_input: Entity<TextInput>,
+    // SQLite
     path_input: Entity<TextInput>,
+    // Sunucu veritabanları (PostgreSQL)
+    host_input: Entity<TextInput>,
+    port_input: Entity<TextInput>,
+    database_input: Entity<TextInput>,
+    user_input: Entity<TextInput>,
+    password_input: Entity<TextInput>,
     /// Kaydet'e basıldığında bulunan hata (boş ad, olmayan dosya...). Formun altında gösterilir.
     error: Option<String>,
     /// Düzenleme modunda: düzenlenen bağlantının id'si. Yeni bağlantıda `None`.
     editing: Option<usize>,
+    /// Düzenlenen bağlantının Keychain anahtarı: şifre alanı boş bırakılırsa eski şifre kalır.
+    existing_secret: Option<String>,
+    test: TestState,
+    test_task: Option<Task<()>>,
 }
 
 impl EventEmitter<DialogEvent> for NewConnectionDialog {}
 
+/// Formdan okunan, henüz kaydedilmemiş bağlantı ve (varsa) yazılan şifre.
+struct FormValues {
+    config: ConnectionConfig,
+    password: String,
+}
+
 impl NewConnectionDialog {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self {
-            step: Step::ChooseKind,
-            name_input: cx.new(|cx| TextInput::new("Bağlantı adı", cx)),
-            path_input: cx.new(|cx| TextInput::new("/yol/veritabani.db", cx)),
-            error: None,
-            editing: None,
-        }
+        Self::with_config(None, &ConnectionConfig::default(), cx)
     }
 
     /// Var olan bir bağlantıyı düzenlemek için: tür seçimi atlanır, alanlar dolu gelir.
     pub fn edit(id: usize, config: &ConnectionConfig, cx: &mut Context<Self>) -> Self {
+        Self::with_config(Some(id), config, cx)
+    }
+
+    fn with_config(
+        editing: Option<usize>,
+        config: &ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let text = |value: &Option<String>, fallback: &str| {
+            value.clone().unwrap_or_else(|| fallback.to_string())
+        };
         let name = config.name.clone();
-        let path = config.path.clone().unwrap_or_default();
+        let path = text(&config.path, "");
+        let host = text(&config.host, "localhost");
+        let port = config.port.unwrap_or(5432).to_string();
+        let database = text(&config.database, "postgres");
+        let user = text(&config.user, "postgres");
+        let password_hint = if config.secret_id.is_some() {
+            "Kayıtlı şifre korunur"
+        } else {
+            "Şifre"
+        };
         Self {
-            step: Step::Form(config.kind.clone()),
+            step: if editing.is_some() {
+                Step::Form(config.kind.clone())
+            } else {
+                Step::ChooseKind
+            },
             name_input: cx.new(|cx| TextInput::new("Bağlantı adı", cx).with_text(name)),
             path_input: cx.new(|cx| TextInput::new("/yol/veritabani.db", cx).with_text(path)),
+            host_input: cx.new(|cx| TextInput::new("localhost", cx).with_text(host)),
+            port_input: cx.new(|cx| TextInput::new("5432", cx).with_text(port)),
+            database_input: cx.new(|cx| TextInput::new("postgres", cx).with_text(database)),
+            user_input: cx.new(|cx| TextInput::new("postgres", cx).with_text(user)),
+            password_input: cx.new(|cx| TextInput::new(password_hint, cx).masked()),
             error: None,
-            editing: Some(id),
+            editing,
+            existing_secret: config.secret_id.clone(),
+            test: TestState::Idle,
+            test_task: None,
         }
     }
 
-    /// Alanları kontrol eder; her şey doğruysa `Created` olayını gönderir, değilse hatayı gösterir.
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).text().trim().to_string();
-        let path = self.path_input.read(cx).text().trim().to_string();
+    fn form_kind(&self) -> Option<DbKind> {
+        match &self.step {
+            Step::Form(kind) => Some(kind.clone()),
+            Step::ChooseKind => None,
+        }
+    }
 
-        let error = if name.is_empty() {
-            Some("Bağlantı adı boş olamaz.".to_string())
-        } else if path.is_empty() {
-            Some("Bir veritabanı dosyası seçin.".to_string())
-        } else if !std::path::Path::new(&path).is_file() {
-            Some(format!("Dosya bulunamadı: {path}"))
-        } else {
-            None
+    /// Formu okur ve kontrol eder. Hata varsa kullanıcıya gösterilecek mesajı döndürür.
+    fn read_form(&self, cx: &Context<Self>) -> Result<FormValues, String> {
+        let read = |input: &Entity<TextInput>| input.read(cx).text().trim().to_string();
+        let name = read(&self.name_input);
+        if name.is_empty() {
+            return Err("Bağlantı adı boş olamaz.".into());
+        }
+        match self.form_kind() {
+            Some(DbKind::Sqlite) => {
+                let path = read(&self.path_input);
+                if path.is_empty() {
+                    return Err("Bir veritabanı dosyası seçin.".into());
+                }
+                if !std::path::Path::new(&path).is_file() {
+                    return Err(format!("Dosya bulunamadı: {path}"));
+                }
+                Ok(FormValues {
+                    config: ConnectionConfig {
+                        name,
+                        kind: DbKind::Sqlite,
+                        path: Some(path),
+                        ..Default::default()
+                    },
+                    password: String::new(),
+                })
+            }
+            Some(DbKind::Postgres) => {
+                let host = read(&self.host_input);
+                let database = read(&self.database_input);
+                let user = read(&self.user_input);
+                if host.is_empty() || database.is_empty() || user.is_empty() {
+                    return Err("Sunucu, veritabanı ve kullanıcı boş olamaz.".into());
+                }
+                let port: u16 = read(&self.port_input)
+                    .parse()
+                    .map_err(|_| "Port 1 ile 65535 arasında bir sayı olmalı.".to_string())?;
+                Ok(FormValues {
+                    config: ConnectionConfig {
+                        name,
+                        kind: DbKind::Postgres,
+                        host: Some(host),
+                        port: Some(port),
+                        database: Some(database),
+                        user: Some(user),
+                        ..Default::default()
+                    },
+                    // Şifrenin başındaki/sonundaki boşluklar şifrenin parçası olabilir: kırpma.
+                    password: self.password_input.read(cx).text().to_string(),
+                })
+            }
+            _ => Err("Bu veritabanı türü henüz desteklenmiyor.".into()),
+        }
+    }
+
+    /// Alanları kontrol eder; her şey doğruysa bağlantıyı kaydetme olayını gönderir.
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let FormValues {
+            mut config,
+            password,
+        } = match self.read_form(cx) {
+            Ok(values) => values,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
         };
 
-        if let Some(error) = error {
-            self.error = Some(error);
-            cx.notify();
-            return;
+        if config.kind == DbKind::Postgres {
+            config.secret_id = self.existing_secret.clone();
+            // Yeni bir şifre yazıldıysa Keychain'e kaydet; boşsa eskisi (varsa) kalır.
+            if !password.is_empty() {
+                let secret_id = config
+                    .secret_id
+                    .clone()
+                    .unwrap_or_else(secrets::new_secret_id);
+                if let Err(error) = secrets::save_password(&secret_id, &password) {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+                config.secret_id = Some(secret_id);
+            }
         }
 
-        let config = ConnectionConfig {
-            name,
-            kind: DbKind::Sqlite,
-            path: Some(path),
-        };
         match self.editing {
             Some(id) => cx.emit(DialogEvent::Updated { id, config }),
             None => cx.emit(DialogEvent::Created(config)),
         }
+    }
+
+    /// Formdaki ayarlarla bağlanmayı dener (kaydetmeden).
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
+        let FormValues { config, password } = match self.read_form(cx) {
+            Ok(values) => values,
+            Err(error) => {
+                self.test = TestState::Failed(error);
+                cx.notify();
+                return;
+            }
+        };
+        // Şifre yazılmadıysa düzenlenen bağlantının kayıtlı şifresini dene.
+        let password = if password.is_empty() {
+            self.existing_secret
+                .as_deref()
+                .and_then(secrets::load_password)
+        } else {
+            Some(password)
+        };
+
+        self.test = TestState::Running;
+        self.error = None;
+        self.test_task = Some(cx.spawn(async move |this, cx| {
+            // `?` hangi hata tipine dönüşeceğini bilsin diye sonucun tipini yazıyoruz.
+            let result: Result<String, db::DbError> = cx
+                .background_spawn(async move {
+                    let mut driver = db::connect_with_password(&config, password.as_deref())?;
+                    let sql = match config.kind {
+                        DbKind::Postgres => "SELECT version()",
+                        _ => "SELECT 'SQLite ' || sqlite_version()",
+                    };
+                    match driver.execute(sql, 1)? {
+                        QueryOutcome::Rows { result, .. } => Ok(result
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map(|value| value.to_string())
+                            .unwrap_or_default()),
+                        QueryOutcome::Affected(_) => Ok(String::new()),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.test = match result {
+                    // Postgres'in sürüm metni uzun: ilk iki sözcük ("PostgreSQL 16.4") yeter.
+                    Ok(version) => TestState::Succeeded(
+                        version
+                            .split_whitespace()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    Err(error) => TestState::Failed(error.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Native dosya seçiciyi açar; seçilen yolu yol kutusuna yazar. Ad boşsa dosya adını
@@ -147,6 +326,32 @@ impl NewConnectionDialog {
             .into_any_element()
     }
 
+    fn render_postgres_form(&self) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(field("Ad", self.name_input.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(field("Sunucu", self.host_input.clone()).flex_1())
+                    .child(field("Port", self.port_input.clone()).w(px(90.))),
+            )
+            .child(field("Veritabanı", self.database_input.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(field("Kullanıcı", self.user_input.clone()).flex_1())
+                    .child(field("Şifre", self.password_input.clone()).flex_1()),
+            )
+            .into_any_element()
+    }
+
     fn render_kind_choice(&self, cx: &Context<Self>) -> AnyElement {
         let kinds = [
             (DbKind::Sqlite, "Bilgisayarındaki bir .db dosyası"),
@@ -162,7 +367,7 @@ impl NewConnectionDialog {
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (kind, description))| {
-                        let enabled = matches!(kind, DbKind::Sqlite);
+                        let enabled = matches!(kind, DbKind::Sqlite | DbKind::Postgres);
                         div()
                             .id(("kind", ix))
                             .flex()
@@ -307,6 +512,7 @@ impl Render for NewConnectionDialog {
         let body = match &self.step {
             Step::ChooseKind => self.render_kind_choice(cx),
             Step::Form(DbKind::Sqlite) => self.render_sqlite_form(cx),
+            Step::Form(DbKind::Postgres) => self.render_postgres_form(),
             Step::Form(kind) => div()
                 .text_color(theme::text_muted())
                 .child(format!("{kind} bağlantı formu henüz hazır değil."))
@@ -316,11 +522,22 @@ impl Render for NewConnectionDialog {
         let subtitle = match &self.step {
             Step::ChooseKind => "Hangi veritabanına bağlanmak istiyorsun?",
             Step::Form(_) if editing => "Değişiklikler kaydedilince bağlantı yeniden açılır.",
+            Step::Form(DbKind::Postgres) => {
+                "Sunucu bilgilerini gir. Şifre macOS Keychain'de saklanır."
+            }
             Step::Form(_) => "Bağlantıya bir ad ver ve veritabanı dosyasını seç.",
         };
 
         let in_form = matches!(self.step, Step::Form(_));
-        let can_save = matches!(self.step, Step::Form(DbKind::Sqlite));
+        let can_save = matches!(self.step, Step::Form(DbKind::Sqlite | DbKind::Postgres));
+        let test_line = match &self.test {
+            TestState::Idle => None,
+            TestState::Running => Some(("Bağlanılıyor...".to_string(), theme::text_muted())),
+            TestState::Succeeded(version) => {
+                Some((format!("Bağlantı başarılı: {version}"), theme::success()))
+            }
+            TestState::Failed(error) => Some((error.clone(), theme::danger())),
+        };
 
         div()
             .w(px(460.))
@@ -350,17 +567,28 @@ impl Render for NewConnectionDialog {
             .when_some(self.error.clone(), |dialog, error| {
                 dialog.child(div().text_xs().text_color(theme::danger()).child(error))
             })
+            .when_some(test_line, |dialog, (text, color)| {
+                dialog.child(div().text_xs().text_color(color).child(text))
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_end()
                     .gap_2()
+                    .when(can_save, |footer| {
+                        footer
+                            .child(button("test", "Bağlantıyı test et").on_click(
+                                cx.listener(|this, _event, _window, cx| this.test_connection(cx)),
+                            ))
+                            .child(div().flex_1())
+                    })
                     .when(in_form && !editing, |footer| {
                         footer.child(button("back", "Geri").on_click(cx.listener(
                             |this, _event, _window, cx| {
                                 this.step = Step::ChooseKind;
                                 this.error = None;
+                                this.test = TestState::Idle;
                                 cx.notify();
                             },
                         )))

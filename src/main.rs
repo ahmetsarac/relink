@@ -6,6 +6,7 @@ mod data_grid;
 mod db;
 mod new_connection_dialog;
 mod query_tab;
+mod secrets;
 mod sidebar;
 mod storage;
 mod text_input;
@@ -159,11 +160,15 @@ impl RootView {
 
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
-        let sql = format!("SELECT * FROM \"{}\"", table.replace('"', "\"\""));
+        let table_name = table.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    db::connect(&config).and_then(|mut driver| driver.execute(&sql, ROW_LIMIT))
+                    db::connect(&config).and_then(|mut driver| {
+                        // Tablo adının nasıl tırnaklanacağını sürücü bilir (Postgres'te şema).
+                        let sql = driver.preview_sql(&table_name);
+                        driver.execute(&sql, ROW_LIMIT)
+                    })
                 })
                 .await;
             this.update(cx, |this, cx| {

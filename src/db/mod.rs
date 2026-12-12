@@ -1,3 +1,4 @@
+pub mod postgres;
 pub mod sqlite;
 
 use std::fmt::Display;
@@ -18,6 +19,9 @@ pub enum Value {
     Null,
     Integer(i64),
     Real(f64),
+    /// Tam hassasiyetli ondalık sayı (Postgres NUMERIC). Metin olarak tutulur ki
+    /// `0.1` gibi değerler kayan noktaya çevrilip bozulmasın.
+    Numeric(String),
     Text(String),
     Blob(Vec<u8>),
 }
@@ -28,6 +32,7 @@ impl Display for Value {
             Value::Null => write!(f, "NULL"),
             Value::Integer(n) => write!(f, "{n}"),
             Value::Real(x) => write!(f, "{x}"),
+            Value::Numeric(text) => write!(f, "{text}"),
             Value::Text(s) => write!(f, "{s}"),
             Value::Blob(bytes) => write!(f, "<blob {} bayt>", bytes.len()),
         }
@@ -88,11 +93,37 @@ pub trait DbDriver: Send {
     fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError>;
     /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
+
+    /// Ağaçta görünen bir tablo adı için "tablonun içeriğini getir" SQL'i. Adın nasıl
+    /// tırnaklanacağını (ve şema içerip içermediğini) her sürücü kendisi bilir.
+    fn preview_sql(&self, table: &str) -> String {
+        format!("SELECT * FROM {}", quote_identifier(table))
+    }
 }
 
 /// Bağlantı ayarına göre doğru sürücüyü açar. UI yalnızca bu fonksiyonu ve
 /// `DbDriver` trait'ini bilir; hangi veritabanı türü olduğunu bilmez.
+/// SQL tanımlayıcısını çift tırnağa alır; içindeki `"` işaretleri `""` olur. Böylece adı
+/// ne olursa olsun (boşluk, tırnak, ayrılmış sözcük) güvenle sorguya konur.
+pub fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Bağlantı ayarına göre doğru sürücüyü açar. Şifre gerekiyorsa Keychain'den okunur.
 pub fn connect(config: &ConnectionConfig) -> Result<Box<dyn DbDriver>, DbError> {
+    let password = config
+        .secret_id
+        .as_deref()
+        .and_then(crate::secrets::load_password);
+    connect_with_password(config, password.as_deref())
+}
+
+/// `connect` ile aynı, ama şifreyi dışarıdan alır ("Bağlantıyı test et" henüz kaydedilmemiş
+/// şifreyle çalışır).
+pub fn connect_with_password(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+) -> Result<Box<dyn DbDriver>, DbError> {
     match config.kind {
         DbKind::Sqlite => {
             let path = config
@@ -102,8 +133,10 @@ pub fn connect(config: &ConnectionConfig) -> Result<Box<dyn DbDriver>, DbError> 
             let driver = sqlite::SqliteDriver::open(path)?;
             Ok(Box::new(driver))
         }
-        DbKind::Postgres | DbKind::MySql => {
-            Err(DbError(format!("{} henüz desteklenmiyor", config.kind)))
+        DbKind::Postgres => {
+            let driver = postgres::PostgresDriver::connect(config, password)?;
+            Ok(Box::new(driver))
         }
+        DbKind::MySql => Err(DbError(format!("{} henüz desteklenmiyor", config.kind))),
     }
 }

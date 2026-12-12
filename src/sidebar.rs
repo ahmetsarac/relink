@@ -134,17 +134,17 @@ impl Sidebar {
             ConnectionConfig {
                 name: String::from("local postgres"),
                 kind: DbKind::Postgres,
-                path: None,
+                ..Default::default()
             },
             ConnectionConfig {
                 name: String::from("local mysql"),
                 kind: DbKind::MySql,
-                path: None,
+                ..Default::default()
             },
             ConnectionConfig {
                 name: String::from("local sqlite"),
                 kind: DbKind::Sqlite,
-                path: None,
+                ..Default::default()
             },
         ]
     }
@@ -300,6 +300,15 @@ impl Sidebar {
     }
 
     fn remove_connection(&mut self, id: usize, cx: &mut Context<Self>) {
+        // Bağlantının Keychain'deki şifresi de gitsin; arkada sahipsiz kayıt kalmasın.
+        if let Some(secret_id) = self
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .and_then(|node| node.config.secret_id.clone())
+        {
+            crate::secrets::delete_password(&secret_id);
+        }
         self.nodes.retain(|node| node.id != id);
         self.selected = None;
         self.save();

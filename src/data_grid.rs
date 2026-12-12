@@ -277,7 +277,10 @@ impl DataGrid {
                         |(column, (value, width))| {
                             let is_null = matches!(value, Value::Null);
                             // Sayılar sağa yaslanır: basamaklar alt alta gelir.
-                            let is_number = matches!(value, Value::Integer(_) | Value::Real(_));
+                            let is_number = matches!(
+                                value,
+                                Value::Integer(_) | Value::Real(_) | Value::Numeric(_)
+                            );
                             let is_selected = self.selected == Some((ix, column));
                             cell(*width)
                                 .h_full()
