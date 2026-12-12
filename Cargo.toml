@@ -10,5 +10,6 @@ gpui = "0.3"
 # `font-kit` olmadan macOS'ta hiçbir yazı çizilmez (pencere boş görünür).
 gpui_platform = { version = "0.3", features = ["font-kit"] }
 log = "0.4.35"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

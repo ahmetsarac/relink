@@ -46,14 +46,17 @@ impl Sidebar {
             ConnectionConfig {
                 name: String::from("local postgres"),
                 kind: DbKind::Postgres,
+                path: None,
             },
             ConnectionConfig {
                 name: String::from("local mysql"),
                 kind: DbKind::MySql,
+                path: None,
             },
             ConnectionConfig {
                 name: String::from("local sqlite"),
                 kind: DbKind::Sqlite,
+                path: None,
             },
         ]
     }

@@ -23,4 +23,6 @@ impl std::fmt::Display for DbKind {
 pub struct ConnectionConfig {
     pub name: String,
     pub kind: DbKind,
+    #[serde(default)]
+    pub path: Option<String>,
 }

@@ -1,24 +1,33 @@
 mod app_info;
 mod connection;
 mod sidebar;
+mod sqlite;
 mod storage;
 
 use sidebar::Sidebar;
 
 use app_info::{APP_ID, APP_NAME, APP_VERSION};
 use gpui::{
-    App, Bounds, Context, Entity, Subscription, TitlebarOptions, Window, WindowBounds,
+    AnyElement, App, Bounds, Context, Entity, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
 use crate::{connection::ConnectionConfig, sidebar::SidebarEvent};
 
+enum TablesState {
+    Idle,                // henüz bir şey istenmedi
+    Loading,             // istendi, bekleniyor
+    Loaded(Vec<String>), // geldi
+    Failed(String),      // hata oldu (mesajıyla birlikte)
+}
+
 /// Ana pencerenin kök görünümü. İleride sidebar, sorgu editörü vb. buraya gelecek.
 struct RootView {
     sidebar: Entity<Sidebar>,
     selected: Option<ConnectionConfig>,
     _subscriptions: Vec<Subscription>,
+    tables: TablesState,
 }
 
 impl RootView {
@@ -29,6 +38,25 @@ impl RootView {
         let subscription = cx.subscribe(&sidebar, |this, _sidebar, event, cx| match event {
             SidebarEvent::ConnectionSelected(connection) => {
                 this.selected = Some(connection.clone());
+                if let Some(path) = connection.path.clone() {
+                    this.tables = TablesState::Loading;
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_spawn(async move { crate::sqlite::list_tables(&path) })
+                            .await;
+                        this.update(cx, |this, cx| {
+                            this.tables = match result {
+                                Ok(tables) => TablesState::Loaded(tables),
+                                Err(error) => TablesState::Failed(error.to_string()),
+                            };
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                } else {
+                    this.tables = TablesState::Idle;
+                }
                 cx.notify();
             }
         });
@@ -37,6 +65,23 @@ impl RootView {
             sidebar,
             selected: None,
             _subscriptions: vec![subscription],
+            tables: TablesState::Idle,
+        }
+    }
+
+    fn render_tables(&self) -> AnyElement {
+        match &self.tables {
+            TablesState::Idle => div().into_any_element(),
+            TablesState::Loading => div().child("Yükleniyor...").into_any_element(),
+            TablesState::Loaded(tables) => div()
+                .flex()
+                .flex_col()
+                .children(tables.iter().map(|table| div().pl_4().child(table.clone())))
+                .into_any_element(),
+            TablesState::Failed(error) => div()
+                .text_color(rgb(0xf48771))
+                .child(error.clone())
+                .into_any_element(),
         }
     }
 }
@@ -55,10 +100,21 @@ impl Render for RootView {
                     .flex_row()
                     .flex_1()
                     .child(self.sidebar.clone())
-                    .child(div().flex_1().px_2().child(match &self.selected {
-                        Some(connection) => format!("{} — {}", connection.name, connection.kind),
-                        None => "Bir bağlantı seçin".to_string(),
-                    })),
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .px_2()
+                            .child(match &self.selected {
+                                Some(connection) => {
+                                    format!("{} — {}", connection.name, connection.kind)
+                                }
+                                None => "Bir bağlantı seçin".to_string(),
+                            })
+                            .child(self.render_tables()),
+                    ),
             )
             .child(
                 div()
