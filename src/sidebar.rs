@@ -21,16 +21,20 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new() -> Self {
-        let mut connections = storage::load_connections().unwrap_or_else(|error| {
-            log::error!("bağlantılar okunamadı: {error}");
-            Vec::new() // hata durumunda yerine bunu kullan
-        });
-        if connections.is_empty() {
-            connections = Self::sample_connections();
-            if let Err(error) = storage::save_connections(&connections) {
-                log::error!("bağlantılar kaydedilemedi: {error}");
+        let connections = match storage::load_connections() {
+            Ok(list) if list.is_empty() => {
+                let connections = Self::sample_connections();
+                if let Err(error) = storage::save_connections(&connections) {
+                    log::error!("bağlantılar kaydedilemedi: {error}");
+                }
+                connections
             }
-        }
+            Ok(list) => list,
+            Err(error) => {
+                log::error!("bağlantılar okunamadı: {error}");
+                Vec::new()
+            }
+        };
         Self {
             connections,
             selected: None,
