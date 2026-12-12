@@ -249,9 +249,10 @@ impl DataGrid {
             Shown::Changed(Some(text)) => text.to_string(),
         };
         self.commit_edit(cx);
-        // Satır ekranın dışındaysa (örn. seçip kaydırdıktan sonra Enter) önce oraya kay:
-        // grid yalnızca görünen satırları çizer, çizilmeyen kutuya yazı gitmez.
-        self.rows_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        // Satır ekranın dışındaysa (örn. seçip kaydırdıktan sonra Enter) oraya kay: grid
+        // yalnızca görünen satırları çizer. `Nearest` görünen satırda hiç kaydırmaz;
+        // `Center` her seferinde ortalar ve tıklanan satır imlecin altından kayardı.
+        self.rows_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         let input = cx.new(|cx| TextInput::new("", cx).compact().with_text(text));
         let subscription = cx.subscribe_in(&input, window, |this, _input, event, window, cx| {
             match event {
@@ -660,8 +661,11 @@ impl DataGrid {
                 .w(px(width))
                 .flex_shrink_0()
                 .h_full()
+                // Sütun yönünde flex: çocuk (metin kutusu) yatayda hücrenin tamamını
+                // kaplar. Satır yönünde olsaydı yalnızca içindeki yazı kadar genişlerdi.
                 .flex()
-                .items_center()
+                .flex_col()
+                .justify_center()
                 .px(px(1.))
                 .child(editor.input.clone())
                 .into_any_element();
