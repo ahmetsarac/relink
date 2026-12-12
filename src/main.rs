@@ -15,13 +15,6 @@ use gpui_platform::application;
 
 use crate::{connection::ConnectionConfig, db::QueryResult, sidebar::SidebarEvent};
 
-enum TablesState {
-    Idle,                // henüz bir şey istenmedi
-    Loading,             // istendi, bekleniyor
-    Loaded(Vec<String>), // geldi
-    Failed(String),      // hata oldu (mesajıyla birlikte)
-}
-
 enum DataState {
     Idle,
     Loading,
@@ -34,9 +27,6 @@ struct RootView {
     sidebar: Entity<Sidebar>,
     selected: Option<ConnectionConfig>,
     _subscriptions: Vec<Subscription>,
-    tables: TablesState,
-    /// Devam eden tablo yükleme görevi. Yeni bir görev yazıldığında eskisi silinir ve iptal olur.
-    load_task: Option<Task<()>>,
     data: DataState,
     data_task: Option<Task<()>>,
 }
@@ -49,24 +39,17 @@ impl RootView {
         let subscription = cx.subscribe(&sidebar, |this, _sidebar, event, cx| match event {
             SidebarEvent::ConnectionSelected(connection) => {
                 this.selected = Some(connection.clone());
-                this.tables = TablesState::Loading;
-                let config = connection.clone();
-                this.load_task = Some(cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_spawn(async move {
-                            db::connect(&config).and_then(|mut driver| driver.list_tables())
-                        })
-                        .await;
-                    this.update(cx, |this, cx| {
-                        this.tables = match result {
-                            Ok(tables) => TablesState::Loaded(tables),
-                            Err(error) => TablesState::Failed(error.to_string()),
-                        };
-                        cx.notify();
-                    })
-                    .ok();
-                }));
                 cx.notify();
+            }
+            SidebarEvent::ConnectionRemoved => {
+                this.selected = None;
+                this.data = DataState::Idle;
+                this.data_task = None;
+                cx.notify();
+            }
+            SidebarEvent::TableSelected { config, table } => {
+                this.selected = Some(config.clone());
+                this.load_table(table.clone(), cx);
             }
         });
         // 3) Self { ... } döndür
@@ -74,8 +57,6 @@ impl RootView {
             sidebar,
             selected: None,
             _subscriptions: vec![subscription],
-            tables: TablesState::Idle,
-            load_task: None,
             data: DataState::Idle,
             data_task: None,
         }
@@ -105,33 +86,6 @@ impl RootView {
         cx.notify();
     }
 
-    fn render_tables(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.tables {
-            TablesState::Idle => div().into_any_element(),
-            TablesState::Loading => div().child("Yükleniyor...").into_any_element(),
-            TablesState::Loaded(tables) => div()
-                .flex()
-                .flex_col()
-                .children(tables.iter().enumerate().map(|(ix, table)| {
-                    let name = table.clone();
-                    div()
-                        .id(ix)
-                        .pl_4()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x2a2d2e)))
-                        .child(table.clone())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.load_table(name.clone(), cx);
-                        }))
-                }))
-                .into_any_element(),
-            TablesState::Failed(error) => div()
-                .text_color(rgb(0xf48771))
-                .child(error.clone())
-                .into_any_element(),
-        }
-    }
-
     fn render_data(&self) -> AnyElement {
         match &self.data {
             DataState::Idle => div().into_any_element(),
@@ -152,7 +106,7 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -178,7 +132,6 @@ impl Render for RootView {
                                 }
                                 None => "Bir bağlantı seçin".to_string(),
                             })
-                            .child(self.render_tables(cx))
                             .child(self.render_data()),
                     ),
             )
