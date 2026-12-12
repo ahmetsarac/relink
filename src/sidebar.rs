@@ -6,6 +6,7 @@ use gpui::{InteractiveElement, StatefulInteractiveElement};
 
 use crate::connection::ConnectionConfig;
 use crate::connection::DbKind;
+use crate::storage;
 
 pub struct Sidebar {
     connections: Vec<ConnectionConfig>,
@@ -20,7 +21,24 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
     pub fn new() -> Self {
-        let connections: Vec<ConnectionConfig> = vec![
+        let mut connections = storage::load_connections().unwrap_or_else(|error| {
+            log::error!("bağlantılar okunamadı: {error}");
+            Vec::new() // hata durumunda yerine bunu kullan
+        });
+        if connections.is_empty() {
+            connections = Self::sample_connections();
+            if let Err(error) = storage::save_connections(&connections) {
+                log::error!("bağlantılar kaydedilemedi: {error}");
+            }
+        }
+        Self {
+            connections,
+            selected: None,
+        }
+    }
+
+    fn sample_connections() -> Vec<ConnectionConfig> {
+        vec![
             ConnectionConfig {
                 name: String::from("local postgres"),
                 kind: DbKind::Postgres,
@@ -33,11 +51,7 @@ impl Sidebar {
                 name: String::from("local sqlite"),
                 kind: DbKind::Sqlite,
             },
-        ];
-        Self {
-            connections,
-            selected: None,
-        }
+        ]
     }
 }
 

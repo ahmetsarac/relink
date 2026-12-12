@@ -1,6 +1,7 @@
 mod app_info;
 mod connection;
 mod sidebar;
+mod storage;
 
 use sidebar::Sidebar;
 
