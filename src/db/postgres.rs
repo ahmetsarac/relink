@@ -11,7 +11,7 @@ use postgres::types::{FromSql, Type};
 use postgres::{Client, Config, NoTls, Row};
 use postgres_native_tls::MakeTlsConnector;
 
-use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value, quote_identifier};
+use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value};
 use crate::connection::{ConnectionConfig, SslMode};
 
 pub struct PostgresDriver {
@@ -55,22 +55,13 @@ impl PostgresDriver {
         Ok(Self { client })
     }
 
-    /// İki sütunlu (şema, ad) sonuçları ağaçta gösterilecek adlara çevirir.
-    /// `public` şemasındakiler yalın ad, diğerleri `şema.ad` olarak görünür.
-    fn schema_names(&mut self, sql: &str) -> Result<Vec<String>, DbError> {
-        let rows = self.client.query(sql, &[])?;
-        Ok(rows
-            .iter()
-            .map(|row| {
-                let schema: String = row.get(0);
-                let name: String = row.get(1);
-                if schema == "public" {
-                    name
-                } else {
-                    format!("{schema}.{name}")
-                }
-            })
-            .collect())
+    /// Tek sütunlu (metin) sorgu sonucunu listeye çevirir. `$1` parametresi şema adıdır.
+    fn names(&mut self, sql: &str, schema: Option<&str>) -> Result<Vec<String>, DbError> {
+        let rows = match schema {
+            Some(schema) => self.client.query(sql, &[&schema])?,
+            None => self.client.query(sql, &[])?,
+        };
+        Ok(rows.iter().map(|row| row.get::<_, String>(0)).collect())
     }
 }
 
@@ -96,37 +87,39 @@ impl From<postgres::Error> for DbError {
     }
 }
 
-/// Sistem şemaları ağaçta gösterilmez.
-const USER_SCHEMAS: &str = "NOT IN ('pg_catalog', 'information_schema', 'pg_toast')";
-
 impl DbDriver for PostgresDriver {
-    fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError> {
+    fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
+        // pg_namespace: tüm şemalar. `pg_` ile başlayanlar ve information_schema sistemin.
+        // `public` en üstte, gerisi alfabetik.
+        self.names(
+            "SELECT nspname::text FROM pg_namespace \
+             WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
+             ORDER BY nspname <> 'public', nspname",
+            None,
+        )
+    }
+
+    fn list_objects(&mut self, schema: &str, kind: ObjectKind) -> Result<Vec<String>, DbError> {
+        // Şema adı SQL'e metin olarak eklenmez, `$1` parametresiyle gönderilir.
         let sql = match kind {
-            ObjectKind::Table => format!(
-                "SELECT table_schema, table_name FROM information_schema.tables \
-                 WHERE table_type = 'BASE TABLE' AND table_schema {USER_SCHEMAS} \
-                 ORDER BY table_schema <> 'public', table_schema, table_name"
-            ),
-            ObjectKind::View => format!(
-                "SELECT table_schema, table_name FROM information_schema.views \
-                 WHERE table_schema {USER_SCHEMAS} \
-                 ORDER BY table_schema <> 'public', table_schema, table_name"
-            ),
-            ObjectKind::Index => format!(
-                "SELECT schemaname::text, indexname::text FROM pg_indexes \
-                 WHERE schemaname {USER_SCHEMAS} \
-                 ORDER BY schemaname <> 'public', schemaname, indexname"
-            ),
-            ObjectKind::Trigger => format!(
-                // DISTINCT: aynı trigger her olay (INSERT/UPDATE...) için ayrı satır döner.
-                // Sıralama, DISTINCT kuralları yüzünden dıştaki sorguda.
-                "SELECT schema, name FROM ( \
-                   SELECT DISTINCT trigger_schema::text AS schema, trigger_name::text AS name \
-                   FROM information_schema.triggers WHERE trigger_schema {USER_SCHEMAS} \
-                 ) AS t ORDER BY schema <> 'public', schema, name"
-            ),
+            ObjectKind::Table => {
+                "SELECT table_name::text FROM information_schema.tables \
+                 WHERE table_type = 'BASE TABLE' AND table_schema = $1 ORDER BY 1"
+            }
+            ObjectKind::View => {
+                "SELECT table_name::text FROM information_schema.views \
+                 WHERE table_schema = $1 ORDER BY 1"
+            }
+            ObjectKind::Index => {
+                "SELECT indexname::text FROM pg_indexes WHERE schemaname = $1 ORDER BY 1"
+            }
+            // DISTINCT: aynı trigger her olay (INSERT/UPDATE...) için ayrı satır döner.
+            ObjectKind::Trigger => {
+                "SELECT DISTINCT trigger_name::text FROM information_schema.triggers \
+                 WHERE trigger_schema = $1 ORDER BY 1"
+            }
         };
-        self.schema_names(&sql)
+        self.names(sql, Some(schema))
     }
 
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError> {
@@ -171,19 +164,6 @@ impl DbDriver for PostgresDriver {
 
     fn is_alive(&mut self) -> bool {
         !self.client.is_closed()
-    }
-
-    fn preview_sql(&self, table: &str) -> String {
-        // Ağaçta `şema.ad` diye gösterilen tablolar (public dışı) için şemayı ayır.
-        // Not: public'te adında nokta olan bir tablo varsa yanlış ayrılır; nadir bir durum.
-        match table.split_once('.') {
-            Some((schema, name)) => format!(
-                "SELECT * FROM {}.{}",
-                quote_identifier(schema),
-                quote_identifier(name)
-            ),
-            None => format!("SELECT * FROM {}", quote_identifier(table)),
-        }
     }
 }
 

@@ -14,34 +14,40 @@ use crate::db::pool::Pool;
 use crate::storage;
 use crate::theme;
 
-/// Bir klasörün içeriğinin yüklenme durumu.
-enum LoadState {
+/// Ağaçta bir dalın içeriğinin yüklenme durumu.
+enum LoadState<T> {
     NotLoaded,
     Loading,
-    Loaded(Vec<String>),
+    Loaded(T),
     Failed(String),
 }
 
-/// Bağlantının altındaki klasör: "Tables", "Views"... İçeriği ilk açılışta yüklenir.
+impl<T> LoadState<T> {
+    /// Henüz yüklenmedi ya da hata aldı: açılınca (yeniden) yüklenmeli.
+    fn needs_load(&self) -> bool {
+        matches!(self, LoadState::NotLoaded | LoadState::Failed(_))
+    }
+}
+
+/// Şemanın altındaki klasör: "Tables", "Views"... İçeriği ilk açılışta yüklenir.
 struct FolderNode {
     kind: ObjectKind,
     expanded: bool,
-    items: LoadState,
+    items: LoadState<Vec<String>>,
     load_task: Option<Task<()>>,
 }
 
-struct ConnectionNode {
-    id: usize,
-    config: ConnectionConfig,
+/// Bağlantının altındaki şema (Postgres: `public`, `sales`...; SQLite: `main`).
+struct SchemaNode {
+    name: String,
     expanded: bool,
     folders: Vec<FolderNode>,
 }
 
-impl ConnectionNode {
-    fn new(id: usize, config: ConnectionConfig) -> Self {
+impl SchemaNode {
+    fn new(name: String) -> Self {
         Self {
-            id,
-            config,
+            name,
             expanded: false,
             folders: ObjectKind::ALL
                 .into_iter()
@@ -56,13 +62,36 @@ impl ConnectionNode {
     }
 }
 
+struct ConnectionNode {
+    id: usize,
+    config: ConnectionConfig,
+    expanded: bool,
+    /// Şemalar bağlantı ilk açıldığında yüklenir.
+    schemas: LoadState<Vec<SchemaNode>>,
+    load_task: Option<Task<()>>,
+}
+
+impl ConnectionNode {
+    fn new(id: usize, config: ConnectionConfig) -> Self {
+        Self {
+            id,
+            config,
+            expanded: false,
+            schemas: LoadState::NotLoaded,
+            load_task: None,
+        }
+    }
+}
+
 /// Ağaçtaki bir satırın kimliği. Seçili satırı işaretlemek için kullanılır.
 /// Bağlantıyı sıra numarasıyla değil id ile tuttuğumuz için liste değişse de doğru kalır.
+/// Şema, nesne ve öğeler o dalın içindeki sıralarıyla tutulur.
 #[derive(Clone, Copy, PartialEq)]
 enum TreeKey {
     Connection(usize),
-    Folder(usize, ObjectKind),
-    Item(usize, ObjectKind, usize),
+    Schema(usize, usize),
+    Folder(usize, usize, ObjectKind),
+    Item(usize, usize, ObjectKind, usize),
 }
 
 /// Sağ tıkla açılan menü: hangi bağlantı için ve ekranın neresinde.
@@ -82,6 +111,7 @@ pub enum SidebarEvent {
     TableSelected {
         connection_id: usize,
         config: ConnectionConfig,
+        schema: String,
         table: String,
     },
     ConnectionRemoved {
@@ -154,8 +184,22 @@ impl Sidebar {
         self.nodes.iter_mut().find(|node| node.id == id)
     }
 
-    fn folder_mut(&mut self, id: usize, kind: ObjectKind) -> Option<&mut FolderNode> {
-        self.node_mut(id)?
+    /// `id` bağlantısının `sx` sıradaki şeması (şemalar yüklendiyse).
+    fn schema_at(&mut self, id: usize, sx: usize) -> Option<&mut SchemaNode> {
+        match &mut self.node_mut(id)?.schemas {
+            LoadState::Loaded(schemas) => schemas.get_mut(sx),
+            _ => None,
+        }
+    }
+
+    /// Şemayı adıyla bulur: arka plan yüklemesi bittiğinde sıra değişmiş olabilir.
+    fn folder_mut(&mut self, id: usize, schema: &str, kind: ObjectKind) -> Option<&mut FolderNode> {
+        let LoadState::Loaded(schemas) = &mut self.node_mut(id)?.schemas else {
+            return None;
+        };
+        schemas
+            .iter_mut()
+            .find(|node| node.name == schema)?
             .folders
             .iter_mut()
             .find(|folder| folder.kind == kind)
@@ -169,30 +213,55 @@ impl Sidebar {
             return;
         };
         node.expanded = !node.expanded;
-        cx.notify();
-    }
-
-    fn click_folder(&mut self, id: usize, kind: ObjectKind, cx: &mut Context<Self>) {
-        self.selected = Some(TreeKey::Folder(id, kind));
-        let Some(folder) = self.folder_mut(id, kind) else {
-            return;
-        };
-        folder.expanded = !folder.expanded;
-        let needs_load = matches!(folder.items, LoadState::NotLoaded | LoadState::Failed(_));
-        if folder.expanded && needs_load {
-            self.load_folder(id, kind, cx);
+        if node.expanded && node.schemas.needs_load() {
+            self.load_schemas(id, cx);
         }
         cx.notify();
     }
 
-    fn click_item(&mut self, id: usize, kind: ObjectKind, ix: usize, cx: &mut Context<Self>) {
-        self.selected = Some(TreeKey::Item(id, kind, ix));
+    fn click_schema(&mut self, id: usize, sx: usize, cx: &mut Context<Self>) {
+        self.selected = Some(TreeKey::Schema(id, sx));
+        if let Some(schema) = self.schema_at(id, sx) {
+            schema.expanded = !schema.expanded;
+        }
+        cx.notify();
+    }
+
+    fn click_folder(&mut self, id: usize, sx: usize, kind: ObjectKind, cx: &mut Context<Self>) {
+        self.selected = Some(TreeKey::Folder(id, sx, kind));
+        let Some(schema) = self.schema_at(id, sx) else {
+            return;
+        };
+        let schema_name = schema.name.clone();
+        let Some(folder) = schema.folders.iter_mut().find(|folder| folder.kind == kind) else {
+            return;
+        };
+        folder.expanded = !folder.expanded;
+        if folder.expanded && folder.items.needs_load() {
+            self.load_folder(id, schema_name, kind, cx);
+        }
+        cx.notify();
+    }
+
+    fn click_item(
+        &mut self,
+        id: usize,
+        sx: usize,
+        kind: ObjectKind,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(TreeKey::Item(id, sx, kind, ix));
         // Şimdilik yalnızca tablolar veri gösteriyor.
         if kind == ObjectKind::Table {
-            let Some(node) = self.nodes.iter().find(|node| node.id == id) else {
+            let Some(config) = self.node_mut(id).map(|node| node.config.clone()) else {
                 return;
             };
-            let table = node
+            let Some(schema) = self.schema_at(id, sx) else {
+                return;
+            };
+            let schema_name = schema.name.clone();
+            let table = schema
                 .folders
                 .iter()
                 .find(|folder| folder.kind == kind)
@@ -203,7 +272,8 @@ impl Sidebar {
             if let Some(table) = table {
                 cx.emit(SidebarEvent::TableSelected {
                     connection_id: id,
-                    config: node.config.clone(),
+                    config,
+                    schema: schema_name,
                     table,
                 });
             }
@@ -213,7 +283,7 @@ impl Sidebar {
 
     // ---- Yükleme ----
 
-    fn load_folder(&mut self, id: usize, kind: ObjectKind, cx: &mut Context<Self>) {
+    fn load_schemas(&mut self, id: usize, cx: &mut Context<Self>) {
         let Some(node) = self.node_mut(id) else {
             return;
         };
@@ -221,13 +291,58 @@ impl Sidebar {
         let pool = Pool::global(cx);
         let task = cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move {
-                    pool.run(id, &config, |driver| driver.list_objects(kind))
-                })
+                .background_spawn(
+                    async move { pool.run(id, &config, |driver| driver.list_schemas()) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 // Beklerken bağlantı silinmiş olabilir: id ile ara.
-                if let Some(folder) = this.folder_mut(id, kind) {
+                if let Some(node) = this.node_mut(id) {
+                    node.schemas = match result {
+                        Ok(names) => {
+                            let mut schemas: Vec<SchemaNode> =
+                                names.into_iter().map(SchemaNode::new).collect();
+                            // Tek şema varsa (SQLite'ta genelde `main`) kullanıcı bir tık daha
+                            // atmasın: kendiliğinden açık gelsin.
+                            if let [only] = schemas.as_mut_slice() {
+                                only.expanded = true;
+                            }
+                            LoadState::Loaded(schemas)
+                        }
+                        Err(error) => LoadState::Failed(error.to_string()),
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(node) = self.node_mut(id) {
+            node.schemas = LoadState::Loading;
+            node.load_task = Some(task);
+        }
+    }
+
+    fn load_folder(&mut self, id: usize, schema: String, kind: ObjectKind, cx: &mut Context<Self>) {
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let config = node.config.clone();
+        let pool = Pool::global(cx);
+        // İki kopya: biri arka planda sorguya, biri sonucu yerine yazarken aramaya.
+        // `schema`'nın kendisi bu fonksiyonun sonunda klasörü bulmak için lazım.
+        let schema_for_query = schema.clone();
+        let schema_for_update = schema.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(id, &config, |driver| {
+                        driver.list_objects(&schema_for_query, kind)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // Beklerken bağlantı silinmiş olabilir: id ve şema adıyla ara.
+                if let Some(folder) = this.folder_mut(id, &schema_for_update, kind) {
                     folder.items = match result {
                         Ok(items) => LoadState::Loaded(items),
                         Err(error) => LoadState::Failed(error.to_string()),
@@ -237,7 +352,7 @@ impl Sidebar {
             })
             .ok();
         });
-        if let Some(folder) = self.folder_mut(id, kind) {
+        if let Some(folder) = self.folder_mut(id, &schema, kind) {
             folder.items = LoadState::Loading;
             folder.load_task = Some(task);
         }
@@ -357,61 +472,102 @@ impl Sidebar {
                 continue;
             }
 
-            for folder in &node.folders {
-                let kind = folder.kind;
-                let label = match &folder.items {
-                    LoadState::Loaded(items) => format!("{} ({})", kind.label(), items.len()),
-                    _ => kind.label().to_string(),
-                };
-                rows.push(
-                    tree_row(
-                        format!("f{id}-{kind:?}"),
-                        1,
-                        Some(folder.expanded),
-                        (icon::FOLDER, theme::icon_folder()),
-                        label,
-                        self.selected == Some(TreeKey::Folder(id, kind)),
-                    )
-                    .on_click(
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.click_folder(id, kind, cx)
-                        }),
-                    )
-                    .into_any_element(),
-                );
-                if !folder.expanded {
+            let schemas = match &node.schemas {
+                LoadState::NotLoaded => continue,
+                LoadState::Loading => {
+                    rows.push(message_row(1, "Bağlanılıyor...", false));
                     continue;
                 }
+                LoadState::Failed(error) => {
+                    rows.push(message_row(1, error, true));
+                    continue;
+                }
+                LoadState::Loaded(schemas) => schemas,
+            };
+            for (sx, schema) in schemas.iter().enumerate() {
+                self.render_schema(id, sx, schema, &mut rows, cx);
+            }
+        }
+        rows
+    }
 
-                match &folder.items {
-                    LoadState::NotLoaded => {}
-                    LoadState::Loading => rows.push(message_row(2, "Yükleniyor...", false)),
-                    LoadState::Failed(error) => rows.push(message_row(2, error, true)),
-                    LoadState::Loaded(items) if items.is_empty() => {
-                        rows.push(message_row(2, "(boş)", false))
-                    }
-                    LoadState::Loaded(items) => {
-                        for (ix, name) in items.iter().enumerate() {
-                            rows.push(
-                                tree_row(
-                                    format!("i{id}-{kind:?}-{ix}"),
-                                    2,
-                                    None,
-                                    item_icon(kind),
-                                    name.clone(),
-                                    self.selected == Some(TreeKey::Item(id, kind, ix)),
-                                )
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.click_item(id, kind, ix, cx)
-                                }))
-                                .into_any_element(),
-                            );
-                        }
+    fn render_schema(
+        &self,
+        id: usize,
+        sx: usize,
+        schema: &SchemaNode,
+        rows: &mut Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) {
+        rows.push(
+            tree_row(
+                format!("s{id}-{sx}"),
+                1,
+                Some(schema.expanded),
+                (icon::SCHEMA, theme::icon_schema()),
+                schema.name.clone(),
+                self.selected == Some(TreeKey::Schema(id, sx)),
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| this.click_schema(id, sx, cx)))
+            .into_any_element(),
+        );
+        if !schema.expanded {
+            return;
+        }
+
+        for folder in &schema.folders {
+            let kind = folder.kind;
+            let label = match &folder.items {
+                LoadState::Loaded(items) => format!("{} ({})", kind.label(), items.len()),
+                _ => kind.label().to_string(),
+            };
+            rows.push(
+                tree_row(
+                    format!("f{id}-{sx}-{kind:?}"),
+                    2,
+                    Some(folder.expanded),
+                    (icon::FOLDER, theme::icon_folder()),
+                    label,
+                    self.selected == Some(TreeKey::Folder(id, sx, kind)),
+                )
+                .on_click(
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.click_folder(id, sx, kind, cx)
+                    }),
+                )
+                .into_any_element(),
+            );
+            if !folder.expanded {
+                continue;
+            }
+
+            match &folder.items {
+                LoadState::NotLoaded => {}
+                LoadState::Loading => rows.push(message_row(3, "Yükleniyor...", false)),
+                LoadState::Failed(error) => rows.push(message_row(3, error, true)),
+                LoadState::Loaded(items) if items.is_empty() => {
+                    rows.push(message_row(3, "(boş)", false))
+                }
+                LoadState::Loaded(items) => {
+                    for (ix, name) in items.iter().enumerate() {
+                        rows.push(
+                            tree_row(
+                                format!("i{id}-{sx}-{kind:?}-{ix}"),
+                                3,
+                                None,
+                                item_icon(kind),
+                                name.clone(),
+                                self.selected == Some(TreeKey::Item(id, sx, kind, ix)),
+                            )
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.click_item(id, sx, kind, ix, cx)
+                            }))
+                            .into_any_element(),
+                        );
                     }
                 }
             }
         }
-        rows
     }
 }
 

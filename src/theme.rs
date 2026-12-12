@@ -101,6 +101,9 @@ pub fn scrollbar_hover() -> Rgba {
 pub fn icon_database() -> Rgba {
     rgb(0x5cc8e0)
 }
+pub fn icon_schema() -> Rgba {
+    rgb(0x9fb6d0)
+}
 pub fn icon_folder() -> Rgba {
     rgb(0x6f84a3)
 }

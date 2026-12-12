@@ -91,7 +91,12 @@ impl ObjectKind {
 
 pub trait DbDriver: Send {
     /// Verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
-    fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError>;
+    /// Veritabanındaki şemalar (Postgres: `public`, `sales`...; SQLite: `main` ve
+    /// varsa ATTACH edilmiş veritabanları). Ağaçta bağlantının altında görünürler.
+    fn list_schemas(&mut self) -> Result<Vec<String>, DbError>;
+
+    /// Bir şemadaki, verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
+    fn list_objects(&mut self, schema: &str, kind: ObjectKind) -> Result<Vec<String>, DbError>;
     /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
 
@@ -103,8 +108,14 @@ pub trait DbDriver: Send {
         true
     }
 
-    fn preview_sql(&self, table: &str) -> String {
-        format!("SELECT * FROM {}", quote_identifier(table))
+    /// Bir tablonun içeriğini getiren SQL. Şema ve tablo adı ayrı ayrı tırnaklanır, böylece
+    /// adlarında nokta, boşluk ya da tırnak olsa bile doğru çalışır.
+    fn preview_sql(&self, schema: &str, table: &str) -> String {
+        format!(
+            "SELECT * FROM {}.{}",
+            quote_identifier(schema),
+            quote_identifier(table)
+        )
     }
 }
 

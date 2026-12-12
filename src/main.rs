@@ -39,6 +39,8 @@ enum TabState {
 /// Sekmenin içeriği: bir tablonun verisi ya da bir SQL editörü.
 enum TabKind {
     Table {
+        schema: String,
+        table: String,
         state: TabState,
         _load_task: Option<Task<()>>,
     },
@@ -88,8 +90,15 @@ impl RootView {
                 SidebarEvent::TableSelected {
                     connection_id,
                     config,
+                    schema,
                     table,
-                } => this.open_table(*connection_id, config.clone(), table.clone(), cx),
+                } => this.open_table(
+                    *connection_id,
+                    config.clone(),
+                    schema.clone(),
+                    table.clone(),
+                    cx,
+                ),
             },
         );
         Self {
@@ -145,13 +154,14 @@ impl RootView {
         &mut self,
         connection_id: usize,
         config: ConnectionConfig,
+        schema: String,
         table: String,
         cx: &mut Context<Self>,
     ) {
         if let Some(ix) = self.tabs.iter().position(|tab| {
             tab.connection_id == connection_id
-                && tab.title == table
-                && matches!(tab.kind, TabKind::Table { .. })
+                && matches!(&tab.kind, TabKind::Table { schema: s, table: t, .. }
+                    if *s == schema && *t == table)
         }) {
             self.active_tab = Some(ix);
             cx.notify();
@@ -160,14 +170,14 @@ impl RootView {
 
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
-        let table_name = table.clone();
+        let (schema_name, table_name) = (schema.clone(), table.clone());
         let pool = Pool::global(cx);
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     pool.run(connection_id, &config, |driver| {
-                        // Tablo adının nasıl tırnaklanacağını sürücü bilir (Postgres'te şema).
-                        let sql = driver.preview_sql(&table_name);
+                        // Adların nasıl tırnaklanacağını sürücü bilir.
+                        let sql = driver.preview_sql(&schema_name, &table_name);
                         driver.execute(&sql, ROW_LIMIT)
                     })
                 })
@@ -195,11 +205,19 @@ impl RootView {
             })
             .ok();
         });
+        // Varsayılan şemadaki tablolar yalın adla, diğerleri `şema.tablo` olarak görünür.
+        let title = if schema == "public" || schema == "main" {
+            table.clone()
+        } else {
+            format!("{schema}.{table}")
+        };
         self.tabs.push(Tab {
             id: tab_id,
             connection_id,
-            title: table,
+            title,
             kind: TabKind::Table {
+                schema,
+                table,
                 state: TabState::Loading,
                 _load_task: Some(task),
             },

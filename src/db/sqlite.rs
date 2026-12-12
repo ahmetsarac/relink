@@ -14,7 +14,17 @@ impl SqliteDriver {
 }
 
 impl DbDriver for SqliteDriver {
-    fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError> {
+    fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
+        // `main`: açılan dosya; ATTACH edilen veritabanları da burada görünür.
+        // `temp` geçici nesneler içindir, ağaçta göstermiyoruz.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM pragma_database_list WHERE name <> 'temp' ORDER BY seq")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
+    }
+
+    fn list_objects(&mut self, schema: &str, kind: ObjectKind) -> Result<Vec<String>, DbError> {
         // sqlite_master'daki `type` sütununun değerleri.
         let type_name = match kind {
             ObjectKind::Table => "table",
@@ -24,11 +34,14 @@ impl DbDriver for SqliteDriver {
         };
         // `sqlite_` ile başlayanlar SQLite'ın kendi iç nesneleri (örn. sqlite_autoindex_...).
         // `_` LIKE'ta "herhangi bir karakter" demek; ESCAPE ile düz alt çizgi olarak arıyoruz.
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM sqlite_master \
+        // Her şemanın kendi `sqlite_master` tablosu var: `main.sqlite_master`, `diger.sqlite_master`.
+        let sql = format!(
+            "SELECT name FROM {}.sqlite_master \
              WHERE type = ?1 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
              ORDER BY name",
-        )?;
+            super::quote_identifier(schema)
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([type_name], |row| row.get(0))?;
         let names = rows.collect::<Result<Vec<String>, _>>()?;
         Ok(names)
