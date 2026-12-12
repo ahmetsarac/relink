@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
-use crate::connection::{ConnectionConfig, DbKind};
+use crate::connection::{ConnectionConfig, DbKind, SslMode};
 use crate::db::{self, QueryOutcome};
 use crate::secrets;
 use crate::text_input::TextInput;
@@ -50,6 +50,7 @@ pub struct NewConnectionDialog {
     existing_secret: Option<String>,
     test: TestState,
     test_task: Option<Task<()>>,
+    ssl_mode: SslMode,
 }
 
 impl EventEmitter<DialogEvent> for NewConnectionDialog {}
@@ -107,6 +108,7 @@ impl NewConnectionDialog {
             existing_secret: config.secret_id.clone(),
             test: TestState::Idle,
             test_task: None,
+            ssl_mode: config.ssl_mode,
         }
     }
 
@@ -161,6 +163,7 @@ impl NewConnectionDialog {
                         port: Some(port),
                         database: Some(database),
                         user: Some(user),
+                        ssl_mode: self.ssl_mode,
                         ..Default::default()
                     },
                     // Şifrenin başındaki/sonundaki boşluklar şifrenin parçası olabilir: kırpma.
@@ -234,31 +237,40 @@ impl NewConnectionDialog {
             let result: Result<String, db::DbError> = cx
                 .background_spawn(async move {
                     let mut driver = db::connect_with_password(&config, password.as_deref())?;
+                    // Postgres'te sürümün yanında bağlantının gerçekten şifreli olup olmadığını
+                    // da soruyoruz: "Tercih et" modunda sunucu SSL'siz de kabul edebilir.
                     let sql = match config.kind {
-                        DbKind::Postgres => "SELECT version()",
+                        DbKind::Postgres => {
+                            "SELECT version(), (SELECT ssl::text FROM pg_stat_ssl \
+                             WHERE pid = pg_backend_pid())"
+                        }
                         _ => "SELECT 'SQLite ' || sqlite_version()",
                     };
-                    match driver.execute(sql, 1)? {
-                        QueryOutcome::Rows { result, .. } => Ok(result
-                            .rows
-                            .first()
-                            .and_then(|row| row.first())
-                            .map(|value| value.to_string())
-                            .unwrap_or_default()),
-                        QueryOutcome::Affected(_) => Ok(String::new()),
-                    }
+                    let row = match driver.execute(sql, 1)? {
+                        QueryOutcome::Rows { result, .. } => {
+                            result.rows.into_iter().next().unwrap_or_default()
+                        }
+                        QueryOutcome::Affected(_) => Vec::new(),
+                    };
+                    // Postgres'in sürüm metni uzun: ilk iki sözcük ("PostgreSQL 16.4") yeter.
+                    let version = row
+                        .first()
+                        .map(|value| value.to_string())
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Ok(match row.get(1).map(|value| value.to_string()).as_deref() {
+                        Some("true") => format!("{version}, şifreli (SSL)"),
+                        Some(_) => format!("{version}, şifresiz"),
+                        None => version,
+                    })
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.test = match result {
-                    // Postgres'in sürüm metni uzun: ilk iki sözcük ("PostgreSQL 16.4") yeter.
-                    Ok(version) => TestState::Succeeded(
-                        version
-                            .split_whitespace()
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
+                    Ok(summary) => TestState::Succeeded(summary),
                     Err(error) => TestState::Failed(error.to_string()),
                 };
                 cx.notify();
@@ -326,7 +338,64 @@ impl NewConnectionDialog {
             .into_any_element()
     }
 
-    fn render_postgres_form(&self) -> AnyElement {
+    /// SSL modları için yan yana duran seçim düğmeleri (segmented control).
+    fn render_ssl_choice(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.ssl_mode;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded_md()
+                    .bg(theme::bg_sunken())
+                    .border_1()
+                    .border_color(theme::line())
+                    .children(SslMode::ALL.into_iter().enumerate().map(|(ix, mode)| {
+                        let selected = mode == current;
+                        div()
+                            .id(("ssl", ix))
+                            .flex_1()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected, |option| {
+                                option
+                                    .bg(theme::bg_raised())
+                                    .text_color(theme::text())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |option| {
+                                option
+                                    .text_color(theme::text_muted())
+                                    .hover(|style| style.bg(theme::hover()))
+                            })
+                            .child(mode.label())
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.ssl_mode = mode;
+                                // Ayar değişti: önceki test sonucu artık geçerli değil.
+                                this.test = TestState::Idle;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_faint())
+                    .child(current.description()),
+            )
+    }
+
+    fn render_postgres_form(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -341,6 +410,7 @@ impl NewConnectionDialog {
                     .child(field("Port", self.port_input.clone()).w(px(90.))),
             )
             .child(field("Veritabanı", self.database_input.clone()))
+            .child(field("SSL", self.render_ssl_choice(cx)))
             .child(
                 div()
                     .flex()
@@ -512,7 +582,7 @@ impl Render for NewConnectionDialog {
         let body = match &self.step {
             Step::ChooseKind => self.render_kind_choice(cx),
             Step::Form(DbKind::Sqlite) => self.render_sqlite_form(cx),
-            Step::Form(DbKind::Postgres) => self.render_postgres_form(),
+            Step::Form(DbKind::Postgres) => self.render_postgres_form(cx),
             Step::Form(kind) => div()
                 .text_color(theme::text_muted())
                 .child(format!("{kind} bağlantı formu henüz hazır değil."))

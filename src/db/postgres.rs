@@ -6,11 +6,13 @@
 use std::error::Error;
 use std::time::Duration;
 
+use postgres::config::SslMode as PgSslMode;
 use postgres::types::{FromSql, Type};
 use postgres::{Client, Config, NoTls, Row};
+use postgres_native_tls::MakeTlsConnector;
 
 use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value, quote_identifier};
-use crate::connection::ConnectionConfig;
+use crate::connection::{ConnectionConfig, SslMode};
 
 pub struct PostgresDriver {
     client: Client,
@@ -28,7 +30,28 @@ impl PostgresDriver {
         if let Some(password) = password {
             pg.password(password);
         }
-        let client = pg.connect(NoTls)?;
+
+        // TLS: Postgres'in kendi sslmode seçeneği "şifreleme olsun mu?" sorusunu, bizim
+        // bağlayıcımız (connector) ise "sertifikaya güvenelim mi?" sorusunu cevaplar.
+        let (pg_mode, verify) = match config.ssl_mode {
+            SslMode::Disable => (PgSslMode::Disable, false),
+            SslMode::Prefer => (PgSslMode::Prefer, false),
+            SslMode::Require => (PgSslMode::Require, false),
+            SslMode::VerifyFull => (PgSslMode::Require, true),
+        };
+        pg.ssl_mode(pg_mode);
+
+        let client = if config.ssl_mode == SslMode::Disable {
+            pg.connect(NoTls)?
+        } else {
+            // macOS'un kendi TLS altyapısı (Security framework); OpenSSL gerekmez.
+            let connector = native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(!verify)
+                .danger_accept_invalid_hostnames(!verify)
+                .build()
+                .map_err(|error| DbError(format!("TLS hazırlanamadı: {error}")))?;
+            pg.connect(MakeTlsConnector::new(connector))?
+        };
         Ok(Self { client })
     }
 
@@ -54,10 +77,22 @@ impl PostgresDriver {
 impl From<postgres::Error> for DbError {
     fn from(error: postgres::Error) -> Self {
         // Sunucunun kendi mesajı (örn. `relation "x" does not exist`) en anlaşılır olanı.
-        match error.as_db_error() {
-            Some(db) => DbError(db.message().to_string()),
-            None => DbError(error.to_string()),
+        if let Some(db) = error.as_db_error() {
+            return DbError(db.message().to_string());
         }
+        // Bağlantı/TLS hatalarında asıl sebep zincirin altında: "error performing TLS
+        // handshake" tek başına anlatmıyor, altındaki "certificate was not trusted" anlatıyor.
+        let mut message = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            let cause_text = cause.to_string();
+            if !message.contains(&cause_text) {
+                message.push_str(": ");
+                message.push_str(&cause_text);
+            }
+            source = cause.source();
+        }
+        DbError(message)
     }
 }
 

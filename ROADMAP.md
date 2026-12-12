@@ -11,6 +11,8 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 - **Bağlantı havuzu:** her bağlantı ilk kullanımda açılıp açık tutuluyor, sonraki işlemler
   onu kullanıyor. Bağlantı koparsa bir kez kendiliğinden yeniden bağlanılıyor. Bağlantı
   düzenlenince ya da silinince kapatılıyor.
+- **TLS/SSL (Postgres):** Kapalı / Tercih et / Zorunlu / Doğrula modları; macOS'un kendi
+  TLS altyapısıyla. "Bağlantıyı test et" bağlantının gerçekten şifreli olup olmadığını da söylüyor.
 - **Nesne ağacı:** Tables / Views / Indexes / Triggers klasörleri, ilk açılışta
   yükleniyor, SVG ikonlu.
 - **Sekmeler:** her tablo ve her SQL editörü kendi sekmesinde açılıyor.
@@ -25,8 +27,9 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 ## Kalanlar
 
 ### 1. Veritabanı bağlantısı
-- [ ] **TLS/SSL desteği.** Şu an yalnızca şifresiz bağlantı (`NoTls`) var. Bulut
-  veritabanları gibi SSL isteyen sunuculara bağlanılamıyor.
+- [ ] **Kendi sertifika otoritesini (CA) seçmek.** "Doğrula" modu yalnızca macOS'un
+  güvendiği sertifikaları kabul ediyor; şirket içi bir CA dosyası seçilemiyor.
+- [ ] İstemci sertifikasıyla kimlik doğrulama (mTLS).
 - [ ] **MySQL sürücüsü.** `DbDriver` trait'i hazır.
 - [ ] **Uzun süren sorguyu iptal etmek.**
 - [ ] **İşlem (transaction) kontrolü:** otomatik commit kapatma, commit ve rollback düğmeleri.
@@ -88,8 +91,19 @@ docker run -d --name relink-pg-test -e POSTGRES_PASSWORD=relink-test \
 ```
 
 Bağlantı bilgileri: `localhost:55432`, veritabanı `relink`, kullanıcı `postgres`,
-şifre `relink-test`. Kaldırmak için:
+şifre `relink-test`.
+
+SSL'i açık ikinci bir sunucu (kendinden imzalı sertifikayla), port 55433:
 
 ```bash
-docker rm -f relink-pg-test
+docker run -d --name relink-pg-ssl -e POSTGRES_PASSWORD=relink-test \
+  -e POSTGRES_DB=relink -p 55433:5432 postgres:16 \
+  -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+  -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+```
+
+Kaldırmak için:
+
+```bash
+docker rm -f relink-pg-test relink-pg-ssl
 ```

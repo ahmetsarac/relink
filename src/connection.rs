@@ -20,6 +20,58 @@ impl std::fmt::Display for DbKind {
     }
 }
 
+/// Sunucuyla bağlantının şifrelenmesi (TLS/SSL). Postgres'in `sslmode` seçeneklerine karşılık gelir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslMode {
+    /// Şifreleme yok.
+    Disable,
+    /// Sunucu destekliyorsa şifrele, desteklemiyorsa şifresiz devam et.
+    #[default]
+    Prefer,
+    /// Şifreleme zorunlu; sertifika doğrulanmaz (kendinden imzalı sertifikalar da kabul).
+    Require,
+    /// Şifreleme zorunlu ve sertifika ile sunucu adı doğrulanır. En güvenlisi.
+    VerifyFull,
+}
+
+impl SslMode {
+    pub const ALL: [SslMode; 4] = [
+        SslMode::Disable,
+        SslMode::Prefer,
+        SslMode::Require,
+        SslMode::VerifyFull,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SslMode::Disable => "Kapalı",
+            SslMode::Prefer => "Tercih et",
+            SslMode::Require => "Zorunlu",
+            SslMode::VerifyFull => "Doğrula",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SslMode::Disable => {
+                "Bağlantı şifrelenmez. Yalnızca kendi bilgisayarındaki sunucular için."
+            }
+            SslMode::Prefer => {
+                "Sunucu destekliyorsa şifrelenir, desteklemiyorsa şifresiz bağlanılır."
+            }
+            SslMode::Require => {
+                "Şifreleme zorunlu, sertifika doğrulanmaz (kendinden imzalı olabilir)."
+            }
+            SslMode::VerifyFull => "Şifreleme zorunlu; sertifika ve sunucu adı doğrulanır.",
+        }
+    }
+}
+
+fn is_default_ssl(mode: &SslMode) -> bool {
+    *mode == SslMode::default()
+}
+
 /// Diske (connections.json) yazılan bağlantı ayarları. Hangi alanların dolu olduğu türe
 /// bağlıdır: SQLite için `path`, sunucu veritabanları için `host`/`port`/`database`/`user`.
 ///
@@ -39,6 +91,8 @@ pub struct ConnectionConfig {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_ssl")]
+    pub ssl_mode: SslMode,
     /// Şifre dosyaya YAZILMAZ; macOS Keychain'de bu anahtarla saklanır.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<String>,
