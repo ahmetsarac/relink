@@ -83,7 +83,11 @@ impl NewConnectionDialog {
         let path = text(&config.path, "");
         let host = text(&config.host, "localhost");
         let port = config.port.unwrap_or(5432).to_string();
-        let database = text(&config.database, "postgres");
+        // MySQL bağlantısı veritabanısız kaydedilmiş olabilir: o zaman boş kalsın.
+        let database = match config.kind {
+            DbKind::MySql => config.database.clone().unwrap_or_default(),
+            _ => text(&config.database, "postgres"),
+        };
         let user = text(&config.user, "postgres");
         let password_hint = if config.secret_id.is_some() {
             "Kayıtlı şifre korunur"
@@ -100,7 +104,15 @@ impl NewConnectionDialog {
             path_input: cx.new(|cx| TextInput::new("/yol/veritabani.db", cx).with_text(path)),
             host_input: cx.new(|cx| TextInput::new("localhost", cx).with_text(host)),
             port_input: cx.new(|cx| TextInput::new("5432", cx).with_text(port)),
-            database_input: cx.new(|cx| TextInput::new("postgres", cx).with_text(database)),
+            database_input: cx.new(|cx| {
+                // MySQL'de veritabanı zorunlu değil; ipucu bunu söylesin.
+                let hint = if config.kind == DbKind::MySql {
+                    "Boş bırakılabilir"
+                } else {
+                    "postgres"
+                };
+                TextInput::new(hint, cx).with_text(database)
+            }),
             user_input: cx.new(|cx| TextInput::new("postgres", cx).with_text(user)),
             password_input: cx.new(|cx| TextInput::new(password_hint, cx).masked()),
             error: None,
@@ -110,6 +122,25 @@ impl NewConnectionDialog {
             test_task: None,
             ssl_mode: config.ssl_mode,
         }
+    }
+
+    /// Tür seçilince sunucu alanlarına o türün alışılmış değerlerini koyar
+    /// (Postgres: 5432 / postgres, MySQL: 3306 / root).
+    fn apply_defaults(&mut self, kind: &DbKind, cx: &mut Context<Self>) {
+        let (port, user, database, database_hint) = match kind {
+            DbKind::Postgres => ("5432", "postgres", "postgres", "postgres"),
+            // MySQL'de boş bırakılırsa tüm veritabanları ağaçta görünür.
+            DbKind::MySql => ("3306", "root", "", "Boş bırakılabilir"),
+            DbKind::Sqlite => return,
+        };
+        self.port_input
+            .update(cx, |input, cx| input.set_text(port, cx));
+        self.user_input
+            .update(cx, |input, cx| input.set_text(user, cx));
+        self.database_input.update(cx, |input, cx| {
+            input.set_text(database, cx);
+            input.set_placeholder(database_hint, cx);
+        });
     }
 
     fn form_kind(&self) -> Option<DbKind> {
@@ -145,12 +176,17 @@ impl NewConnectionDialog {
                     password: String::new(),
                 })
             }
-            Some(DbKind::Postgres) => {
+            Some(kind @ (DbKind::Postgres | DbKind::MySql)) => {
                 let host = read(&self.host_input);
                 let database = read(&self.database_input);
                 let user = read(&self.user_input);
-                if host.is_empty() || database.is_empty() || user.is_empty() {
-                    return Err("Sunucu, veritabanı ve kullanıcı boş olamaz.".into());
+                if host.is_empty() || user.is_empty() {
+                    return Err("Sunucu ve kullanıcı boş olamaz.".into());
+                }
+                // Postgres her zaman bir veritabanına bağlanır; MySQL'de boş bırakılabilir
+                // (o zaman tüm veritabanları ağaçta şema olarak görünür).
+                if database.is_empty() && kind == DbKind::Postgres {
+                    return Err("Veritabanı boş olamaz.".into());
                 }
                 let port: u16 = read(&self.port_input)
                     .parse()
@@ -158,10 +194,10 @@ impl NewConnectionDialog {
                 Ok(FormValues {
                     config: ConnectionConfig {
                         name,
-                        kind: DbKind::Postgres,
+                        kind,
                         host: Some(host),
                         port: Some(port),
-                        database: Some(database),
+                        database: (!database.is_empty()).then_some(database),
                         user: Some(user),
                         ssl_mode: self.ssl_mode,
                         ..Default::default()
@@ -188,7 +224,8 @@ impl NewConnectionDialog {
             }
         };
 
-        if config.kind == DbKind::Postgres {
+        // Sunucu veritabanları şifre kullanır (SQLite dosyası kullanmaz).
+        if config.kind != DbKind::Sqlite {
             config.secret_id = self.existing_secret.clone();
             // Yeni bir şifre yazıldıysa Keychain'e kaydet; boşsa eskisi (varsa) kalır.
             if !password.is_empty() {
@@ -243,6 +280,12 @@ impl NewConnectionDialog {
                         DbKind::Postgres => {
                             "SELECT version(), (SELECT ssl::text FROM pg_stat_ssl \
                              WHERE pid = pg_backend_pid())"
+                        }
+                        DbKind::MySql => {
+                            "SELECT CONCAT('MySQL ', VERSION()), \
+                                    (SELECT IF(VARIABLE_VALUE <> '', 'true', 'false') \
+                                     FROM performance_schema.session_status \
+                                     WHERE VARIABLE_NAME = 'Ssl_cipher')"
                         }
                         _ => "SELECT 'SQLite ' || sqlite_version()",
                     };
@@ -395,7 +438,7 @@ impl NewConnectionDialog {
             )
     }
 
-    fn render_postgres_form(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_server_form(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -437,7 +480,6 @@ impl NewConnectionDialog {
                     .into_iter()
                     .enumerate()
                     .map(|(ix, (kind, description))| {
-                        let enabled = matches!(kind, DbKind::Sqlite | DbKind::Postgres);
                         div()
                             .id(("kind", ix))
                             .flex()
@@ -455,11 +497,7 @@ impl NewConnectionDialog {
                                     .path(icon::DATABASE)
                                     .size(px(20.))
                                     .flex_shrink_0()
-                                    .text_color(if enabled {
-                                        theme::icon_database()
-                                    } else {
-                                        theme::text_faint()
-                                    }),
+                                    .text_color(theme::icon_database()),
                             )
                             .child(
                                 div()
@@ -478,29 +516,17 @@ impl NewConnectionDialog {
                                             .child(description),
                                     ),
                             )
-                            .when(!enabled, |card| {
-                                card.text_color(theme::text_faint()).child(
-                                    div()
-                                        .px_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme::line())
-                                        .text_xs()
-                                        .child("yakında"),
-                                )
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style.bg(theme::hover()).border_color(theme::line_strong())
                             })
-                            .when(enabled, |card| {
-                                card.cursor_pointer()
-                                    .hover(|style| {
-                                        style.bg(theme::hover()).border_color(theme::line_strong())
-                                    })
-                                    .on_click(cx.listener(move |this, _event, window, cx| {
-                                        this.step = Step::Form(kind.clone());
-                                        // Form açılınca ilk kutuya odaklan, kullanıcı hemen yazabilsin.
-                                        this.name_input.focus_handle(cx).focus(window, cx);
-                                        cx.notify();
-                                    }))
-                            })
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.step = Step::Form(kind.clone());
+                                this.apply_defaults(&kind, cx);
+                                // Form açılınca ilk kutuya odaklan, kullanıcı hemen yazabilsin.
+                                this.name_input.focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            }))
                     }),
             )
             .into_any_element()
@@ -582,24 +608,20 @@ impl Render for NewConnectionDialog {
         let body = match &self.step {
             Step::ChooseKind => self.render_kind_choice(cx),
             Step::Form(DbKind::Sqlite) => self.render_sqlite_form(cx),
-            Step::Form(DbKind::Postgres) => self.render_postgres_form(cx),
-            Step::Form(kind) => div()
-                .text_color(theme::text_muted())
-                .child(format!("{kind} bağlantı formu henüz hazır değil."))
-                .into_any_element(),
+            Step::Form(DbKind::Postgres | DbKind::MySql) => self.render_server_form(cx),
         };
 
         let subtitle = match &self.step {
             Step::ChooseKind => "Hangi veritabanına bağlanmak istiyorsun?",
             Step::Form(_) if editing => "Değişiklikler kaydedilince bağlantı yeniden açılır.",
-            Step::Form(DbKind::Postgres) => {
+            Step::Form(DbKind::Postgres | DbKind::MySql) => {
                 "Sunucu bilgilerini gir. Şifre macOS Keychain'de saklanır."
             }
             Step::Form(_) => "Bağlantıya bir ad ver ve veritabanı dosyasını seç.",
         };
 
         let in_form = matches!(self.step, Step::Form(_));
-        let can_save = matches!(self.step, Step::Form(DbKind::Sqlite | DbKind::Postgres));
+        let can_save = matches!(self.step, Step::Form(_));
         let test_line = match &self.test {
             TestState::Idle => None,
             TestState::Running => Some(("Bağlanılıyor...".to_string(), theme::text_muted())),

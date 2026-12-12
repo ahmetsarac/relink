@@ -1,3 +1,4 @@
+pub mod mysql;
 pub mod pool;
 pub mod postgres;
 pub mod sqlite;
@@ -60,6 +61,132 @@ pub enum QueryOutcome {
     Affected(usize),
 }
 
+/// Bir tablonun yapısı: ağaçta tablonun altında gösterilir.
+#[derive(Debug, Clone, Default)]
+pub struct TableDetails {
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnInfo {
+    pub name: String,
+    /// Veritabanının kendi yazımıyla tip: `integer`, `varchar(120)`, `TEXT`...
+    pub data_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Index'in kapsadığı sütunlar, virgülle: `customer_id, placed_on`.
+    pub columns: String,
+    pub unique: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForeignKeyInfo {
+    pub name: String,
+    pub columns: String,
+    /// Bağlanılan tablo ve sütunları: `customers(id)`.
+    pub references: String,
+}
+
+/// Kaydedilecek tek bir satır değişikliği. Değerler metin olarak gönderilir (`None` = NULL);
+/// veritabanı onları sütunun tipine çevirir. `key`: satırı bulan birincil anahtar değerleri.
+#[derive(Debug, Clone)]
+pub enum RowChange {
+    /// Yalnızca verilen sütunlar yazılır; diğerleri veritabanının varsayılanını alır.
+    Insert {
+        values: Vec<(String, Option<String>)>,
+    },
+    Update {
+        key: Vec<(String, Option<String>)>,
+        set: Vec<(String, Option<String>)>,
+    },
+    Delete {
+        key: Vec<(String, Option<String>)>,
+    },
+}
+
+/// Bir değişikliği SQL'e çevirir. Sürücüye özgü kısımlar dışarıdan gelir:
+/// `quote` adları tırnaklar, `placeholder(n, sütun)` n'inci parametrenin yazımını verir
+/// (`?1`, `?`, `$1::text::integer`), `empty_insert` hiçbir sütun verilmeyen INSERT'in kuyruğu.
+/// Dönen liste parametre değerleri (sırasıyla).
+pub fn change_sql(
+    change: &RowChange,
+    table_ref: &str,
+    quote: &dyn Fn(&str) -> String,
+    placeholder: &dyn Fn(usize, &str) -> String,
+    empty_insert: &str,
+) -> (String, Vec<Option<String>>) {
+    let mut params: Vec<Option<String>> = Vec::new();
+    let bind = |column: &str, value: &Option<String>, params: &mut Vec<Option<String>>| {
+        params.push(value.clone());
+        placeholder(params.len(), column)
+    };
+    // Anahtar koşulu: NULL bir değer `=` ile eşleşmez, `IS NULL` gerekir.
+    let where_clause = |key: &[(String, Option<String>)], params: &mut Vec<Option<String>>| {
+        key.iter()
+            .map(|(column, value)| match value {
+                None => format!("{} IS NULL", quote(column)),
+                Some(_) => format!("{} = {}", quote(column), bind(column, value, params)),
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    };
+    let sql = match change {
+        RowChange::Insert { values } if values.is_empty() => {
+            format!("INSERT INTO {table_ref} {empty_insert}")
+        }
+        RowChange::Insert { values } => {
+            let columns: Vec<String> = values.iter().map(|(column, _)| quote(column)).collect();
+            let holders: Vec<String> = values
+                .iter()
+                .map(|(column, value)| bind(column, value, &mut params))
+                .collect();
+            format!(
+                "INSERT INTO {table_ref} ({}) VALUES ({})",
+                columns.join(", "),
+                holders.join(", ")
+            )
+        }
+        RowChange::Update { key, set } => {
+            let assignments: Vec<String> = set
+                .iter()
+                .map(|(column, value)| {
+                    format!("{} = {}", quote(column), bind(column, value, &mut params))
+                })
+                .collect();
+            let condition = where_clause(key, &mut params);
+            format!(
+                "UPDATE {table_ref} SET {} WHERE {condition}",
+                assignments.join(", ")
+            )
+        }
+        RowChange::Delete { key } => {
+            let condition = where_clause(key, &mut params);
+            format!("DELETE FROM {table_ref} WHERE {condition}")
+        }
+    };
+    (sql, params)
+}
+
+/// UPDATE ve DELETE tam olarak bir satırı etkilemeli; aksi halde (satır başkası tarafından
+/// silinmiş ya da anahtar benzersiz değil) tüm işlem geri alınır.
+pub fn check_single_row(change: &RowChange, affected: usize) -> Result<(), DbError> {
+    let expects_one = matches!(change, RowChange::Update { .. } | RowChange::Delete { .. });
+    if expects_one && affected != 1 {
+        return Err(DbError(format!(
+            "Bir değişiklik {affected} satırı etkiledi (1 bekleniyordu): satır bu arada \
+             değişmiş ya da silinmiş olabilir. Hiçbir değişiklik kaydedilmedi."
+        )));
+    }
+    Ok(())
+}
+
 /// Ağaçta klasör olarak gösterilen nesne türleri.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
@@ -97,6 +224,19 @@ pub trait DbDriver: Send {
 
     /// Bir şemadaki, verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
     fn list_objects(&mut self, schema: &str, kind: ObjectKind) -> Result<Vec<String>, DbError>;
+
+    /// Bir tablonun sütunları, index'leri ve yabancı anahtarları.
+    fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetails, DbError>;
+
+    /// Değişiklikleri TEK bir işlem (transaction) içinde uygular: biri başarısız olursa
+    /// hiçbiri kalıcı olmaz. Etkilenen toplam satır sayısını döndürür.
+    fn apply_changes(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: &[ColumnInfo],
+        changes: &[RowChange],
+    ) -> Result<usize, DbError>;
     /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
 
@@ -108,14 +248,35 @@ pub trait DbDriver: Send {
         true
     }
 
-    /// Bir tablonun içeriğini getiren SQL. Şema ve tablo adı ayrı ayrı tırnaklanır, böylece
-    /// adlarında nokta, boşluk ya da tırnak olsa bile doğru çalışır.
-    fn preview_sql(&self, schema: &str, table: &str) -> String {
-        format!(
-            "SELECT * FROM {}.{}",
-            quote_identifier(schema),
-            quote_identifier(table)
-        )
+    /// Bir adı (şema, tablo, sütun) SQL'e güvenle koymak için tırnaklar. Postgres ve SQLite
+    /// çift tırnak kullanır; MySQL bunu ters tırnakla değiştirir.
+    fn quote(&self, identifier: &str) -> String {
+        quote_identifier(identifier)
+    }
+
+    /// Bir tablonun içeriğini getiren SQL. Şema, tablo ve sütun adları ayrı ayrı tırnaklanır,
+    /// böylece adlarında nokta, boşluk ya da tırnak olsa bile doğru çalışır.
+    ///
+    /// `filter`: kullanıcının yazdığı `WHERE` koşulu (olduğu gibi eklenir; kendi
+    /// veritabanında istediği koşulu yazabilir). `order_by`: (sütun, artan mı).
+    fn select_sql(
+        &self,
+        schema: &str,
+        table: &str,
+        filter: Option<&str>,
+        order_by: Option<(&str, bool)>,
+    ) -> String {
+        let mut sql = format!("SELECT * FROM {}.{}", self.quote(schema), self.quote(table));
+        if let Some(filter) = filter.map(str::trim).filter(|filter| !filter.is_empty()) {
+            sql.push_str(" WHERE ");
+            sql.push_str(filter);
+        }
+        if let Some((column, ascending)) = order_by {
+            sql.push_str(" ORDER BY ");
+            sql.push_str(&self.quote(column));
+            sql.push_str(if ascending { " ASC" } else { " DESC" });
+        }
+        sql
     }
 }
 
@@ -155,6 +316,9 @@ pub fn connect_with_password(
             let driver = postgres::PostgresDriver::connect(config, password)?;
             Ok(Box::new(driver))
         }
-        DbKind::MySql => Err(DbError(format!("{} henüz desteklenmiyor", config.kind))),
+        DbKind::MySql => {
+            let driver = mysql::MySqlDriver::connect(config, password)?;
+            Ok(Box::new(driver))
+        }
     }
 }

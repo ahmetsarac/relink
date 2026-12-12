@@ -18,27 +18,32 @@
 //! └───────────────────────────────────────────────────────────────────┘
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, canvas, div,
-    point, px, uniform_list,
+    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, Window, actions, canvas, div, point, px, uniform_list,
 };
 
-use crate::db::{QueryResult, Value};
+use crate::db::{QueryResult, RowChange, Value};
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
-actions!(data_grid, [CopyCell]);
+actions!(data_grid, [CopyCell, EditCell]);
 
 const CONTEXT: &str = "DataGrid";
 
 /// Uygulama açılırken bir kez çağrılır.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-c", CopyCell, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", CopyCell, Some(CONTEXT)),
+        KeyBinding::new("enter", EditCell, Some(CONTEXT)),
+    ]);
 }
 
 const ROW_HEIGHT: f32 = 24.;
@@ -74,6 +79,13 @@ enum Drag {
     },
 }
 
+/// Grid'in dışarıya bildirdiği olaylar.
+pub enum DataGridEvent {
+    /// Başlığına tıklanan sütun (sıra numarası). Sıralamayı grid'in sahibi yapar
+    /// (tablo sekmesi sorguyu `ORDER BY` ile yeniden çalıştırır).
+    SortRequested(usize),
+}
+
 pub struct DataGrid {
     result: QueryResult,
     /// Sonuç bir sınırda kesildi mi (alt bilgide gösterilir).
@@ -87,7 +99,39 @@ pub struct DataGrid {
     /// Yatay kaydırma: dıştaki kabın tutamacı.
     columns_scroll: ScrollHandle,
     drag: Option<Drag>,
+    /// `Some`: başlıklar tıklanabilir; içindeki değer şu anki sıralama (sütun, artan mı).
+    sorting: Option<Option<(usize, bool)>>,
+
+    // ---- Düzenleme (yalnızca birincil anahtarı olan tablolarda açılır) ----
+    editable: bool,
+    /// Var olan satırlarda değiştirilen hücreler: (satır, sütun) → yeni değer (`None` = NULL).
+    edits: HashMap<(usize, usize), Option<String>>,
+    /// Silinmek üzere işaretlenen var olan satırlar.
+    deleted: BTreeSet<usize>,
+    /// Eklenen satırlar, sonuç satırlarının ARKASINDA gösterilir. Her hücre:
+    /// `None` = hiç yazılmadı (veritabanının varsayılanı), `Some(None)` = NULL, `Some(Some(v))`.
+    inserted: Vec<Vec<Option<Option<String>>>>,
+    /// Şu an düzenlenen hücre ve içindeki metin kutusu.
+    editing: Option<CellEditor>,
 }
+
+struct CellEditor {
+    row: usize,
+    column: usize,
+    input: Entity<TextInput>,
+    _subscription: Subscription,
+}
+
+/// Bir hücrede gösterilecek değer: bekleyen bir değişiklik varsa o.
+enum Shown<'a> {
+    Original(&'a Value),
+    /// Değiştirilmiş ya da yeni satıra yazılmış değer (`None` = NULL).
+    Changed(Option<&'a str>),
+    /// Yeni satırda hiç yazılmamış hücre: veritabanının varsayılanı kullanılacak.
+    Default,
+}
+
+impl gpui::EventEmitter<DataGridEvent> for DataGrid {}
 
 impl DataGrid {
     pub fn new(result: QueryResult, truncated: bool, cx: &mut Context<Self>) -> Self {
@@ -101,6 +145,284 @@ impl DataGrid {
             rows_scroll: UniformListScrollHandle::new(),
             columns_scroll: ScrollHandle::new(),
             drag: None,
+            sorting: None,
+            editable: false,
+            edits: HashMap::new(),
+            deleted: BTreeSet::new(),
+            inserted: Vec::new(),
+            editing: None,
+        }
+    }
+
+    /// Başlıkları tıklanabilir yapar ve şu anki sıralamayı (sütun, artan mı) gösterir.
+    pub fn sortable(mut self, current: Option<(usize, bool)>) -> Self {
+        self.sorting = Some(current);
+        self
+    }
+
+    pub fn column_names(&self) -> &[String] {
+        &self.result.columns
+    }
+
+    pub fn column_widths(&self) -> &[f32] {
+        &self.column_widths
+    }
+
+    /// Yeniden yüklenen bir tabloda, kullanıcının ayarladığı sütun genişliklerini korur.
+    pub fn with_column_widths(mut self, widths: Vec<f32>) -> Self {
+        if widths.len() == self.column_widths.len() {
+            self.column_widths = widths;
+        }
+        self
+    }
+
+    /// Hücre düzenlemeyi açar (tablo sekmesi, birincil anahtar varsa).
+    pub fn editable(mut self, editable: bool) -> Self {
+        self.editable = editable;
+        self
+    }
+
+    fn base_rows(&self) -> usize {
+        self.result.rows.len()
+    }
+
+    fn total_rows(&self) -> usize {
+        self.base_rows() + self.inserted.len()
+    }
+
+    fn shown(&self, row: usize, column: usize) -> Shown<'_> {
+        if row < self.base_rows() {
+            match self.edits.get(&(row, column)) {
+                Some(value) => Shown::Changed(value.as_deref()),
+                None => Shown::Original(&self.result.rows[row][column]),
+            }
+        } else {
+            match self
+                .inserted
+                .get(row - self.base_rows())
+                .and_then(|r| r.get(column))
+            {
+                Some(Some(value)) => Shown::Changed(value.as_deref()),
+                _ => Shown::Default,
+            }
+        }
+    }
+
+    // ---- Düzenleme ----
+
+    /// Kaydedilmeyi bekleyen değişiklik sayısı (değişen, silinen ve eklenen satırlar).
+    pub fn change_count(&self) -> usize {
+        let edited_rows: BTreeSet<usize> = self
+            .edits
+            .keys()
+            .map(|(row, _)| *row)
+            .filter(|row| !self.deleted.contains(row))
+            .collect();
+        edited_rows.len() + self.deleted.len() + self.inserted.len()
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.editable
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Hücrenin içine bir metin kutusu koyar. Enter kaydeder (henüz veritabanına değil,
+    /// bekleyen değişikliklere), Esc vazgeçer.
+    fn start_edit(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editable || self.deleted.contains(&row) {
+            return;
+        }
+        let text = match self.shown(row, column) {
+            // İkili veriyi metin olarak düzenlemek anlamsız.
+            Shown::Original(Value::Blob(_)) => return,
+            Shown::Original(Value::Null) | Shown::Changed(None) | Shown::Default => String::new(),
+            Shown::Original(value) => value.to_string(),
+            Shown::Changed(Some(text)) => text.to_string(),
+        };
+        self.commit_edit(cx);
+        // Satır ekranın dışındaysa (örn. seçip kaydırdıktan sonra Enter) önce oraya kay:
+        // grid yalnızca görünen satırları çizer, çizilmeyen kutuya yazı gitmez.
+        self.rows_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        let input = cx.new(|cx| TextInput::new("", cx).compact().with_text(text));
+        let subscription = cx.subscribe_in(&input, window, |this, _input, event, window, cx| {
+            match event {
+                TextInputEvent::Submit => this.commit_edit(cx),
+                TextInputEvent::Cancel => {
+                    this.editing = None;
+                    cx.notify();
+                }
+            }
+            // Düzenleme bitti: klavye yeniden grid'e (ok tuşları, Enter, ⌘C).
+            this.focus_handle.focus(window, cx);
+        });
+        // Odağı olay bittikten sonra ver: fare olayı hâlâ dağıtılırken grid'in kendi
+        // "tıklanınca odaklan" davranışı odağı geri alabiliyor.
+        let focus = input.focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        self.selected = Some((row, column));
+        self.editing = Some(CellEditor {
+            row,
+            column,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Açık bir hücre düzenlemesi varsa yazılanı bekleyen değişikliklere alır.
+    pub fn commit_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editing.take() else {
+            return;
+        };
+        let text = editor.input.read(cx).text().to_string();
+        self.set_cell(editor.row, editor.column, Some(text), cx);
+    }
+
+    fn set_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let base = self.base_rows();
+        if row < base {
+            // Asıl değere geri dönüldüyse değişiklik değildir.
+            let unchanged = match (&value, &self.result.rows[row][column]) {
+                (None, Value::Null) => true,
+                (Some(text), original) if !matches!(original, Value::Null) => {
+                    *text == original.to_string()
+                }
+                _ => false,
+            };
+            if unchanged {
+                self.edits.remove(&(row, column));
+            } else {
+                self.edits.insert((row, column), value);
+            }
+        } else if let Some(new_row) = self.inserted.get_mut(row - base) {
+            new_row[column] = Some(value);
+        }
+        cx.notify();
+    }
+
+    /// Seçili hücreyi NULL yapar.
+    pub fn set_selected_null(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        if let Some((row, column)) = self.selected {
+            if self.editable && !self.deleted.contains(&row) {
+                self.set_cell(row, column, None, cx);
+            }
+        }
+    }
+
+    /// Sona boş bir satır ekler; hücreleri yazılana kadar "DEFAULT" kalır.
+    pub fn add_row(&mut self, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
+        self.commit_edit(cx);
+        self.inserted.push(vec![None; self.result.columns.len()]);
+        let row = self.total_rows() - 1;
+        self.selected = Some((row, 0));
+        self.rows_scroll.scroll_to_item(row, ScrollStrategy::Bottom);
+        cx.notify();
+    }
+
+    /// Seçili satırı silinecek olarak işaretler (tekrar basınca işareti kaldırır).
+    /// Henüz kaydedilmemiş yeni bir satırsa doğrudan çıkarır.
+    pub fn toggle_delete_selected(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let Some((row, _)) = self.selected else {
+            return;
+        };
+        let base = self.base_rows();
+        if row >= base {
+            if row - base < self.inserted.len() {
+                self.inserted.remove(row - base);
+                self.selected = None;
+            }
+        } else if !self.deleted.remove(&row) {
+            self.deleted.insert(row);
+        }
+        cx.notify();
+    }
+
+    pub fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.edits.clear();
+        self.deleted.clear();
+        self.inserted.clear();
+        if self
+            .selected
+            .is_some_and(|(row, _)| row >= self.base_rows())
+        {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    /// Bekleyen değişiklikleri veritabanına gönderilecek biçime çevirir. Satırlar, birincil
+    /// anahtar sütunlarının (`key_columns`) ASIL değerleriyle bulunur.
+    pub fn pending_changes(&self, key_columns: &[usize]) -> Result<Vec<RowChange>, String> {
+        let names = &self.result.columns;
+        let key_of = |row: usize| -> Result<Vec<(String, Option<String>)>, String> {
+            key_columns
+                .iter()
+                .map(|&column| {
+                    Ok((
+                        names[column].clone(),
+                        param(&self.result.rows[row][column])?,
+                    ))
+                })
+                .collect()
+        };
+
+        let mut changes = Vec::new();
+        for &row in &self.deleted {
+            changes.push(RowChange::Delete { key: key_of(row)? });
+        }
+        let mut updates: BTreeMap<usize, Vec<(String, Option<String>)>> = BTreeMap::new();
+        for ((row, column), value) in &self.edits {
+            if !self.deleted.contains(row) {
+                updates
+                    .entry(*row)
+                    .or_default()
+                    .push((names[*column].clone(), value.clone()));
+            }
+        }
+        for (row, mut set) in updates {
+            set.sort();
+            changes.push(RowChange::Update {
+                key: key_of(row)?,
+                set,
+            });
+        }
+        for new_row in &self.inserted {
+            let values = new_row
+                .iter()
+                .enumerate()
+                .filter_map(|(column, cell)| {
+                    cell.clone().map(|value| (names[column].clone(), value))
+                })
+                .collect();
+            changes.push(RowChange::Insert { values });
+        }
+        Ok(changes)
+    }
+
+    fn edit_cell(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((row, column)) = self.selected {
+            self.start_edit(row, column, window, cx);
         }
     }
 
@@ -125,14 +447,13 @@ impl DataGrid {
         let Some((row, column)) = self.selected else {
             return;
         };
-        if let Some(value) = self.result.rows.get(row).and_then(|r| r.get(column)) {
-            // NULL kopyalanınca boş metin olsun, "NULL" yazısı değil.
-            let text = match value {
-                Value::Null => String::new(),
-                other => other.to_string(),
-            };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        }
+        // NULL kopyalanınca boş metin olsun, "NULL" yazısı değil.
+        let text = match self.shown(row, column) {
+            Shown::Original(Value::Null) | Shown::Changed(None) | Shown::Default => String::new(),
+            Shown::Original(value) => value.to_string(),
+            Shown::Changed(Some(text)) => text.to_string(),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     // ---- Sürükleme ----
@@ -210,14 +531,35 @@ impl DataGrid {
                     .enumerate()
                     .map(|(column, (name, width))| {
                         let start_width = *width;
+                        let sortable = self.sorting.is_some();
+                        let arrow = match self.sorting {
+                            Some(Some((sorted, true))) if sorted == column => Some("↑"),
+                            Some(Some((sorted, false))) if sorted == column => Some("↓"),
+                            _ => None,
+                        };
                         cell(*width)
                             .relative()
                             .h_full()
                             .flex()
                             .items_center()
+                            .gap_1()
                             .border_r_1()
                             .border_color(theme::line())
-                            .child(name.clone())
+                            .when(sortable, |header| {
+                                header
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme::text()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |_this, _event, _window, cx| {
+                                            cx.emit(DataGridEvent::SortRequested(column))
+                                        }),
+                                    )
+                            })
+                            .child(div().truncate().child(name.clone()))
+                            .children(
+                                arrow.map(|arrow| div().text_color(theme::accent()).child(arrow)),
+                            )
                             // Sütunun sağ kenarı: sürükleyerek genişlik değiştirilir.
                             .child(
                                 div()
@@ -251,9 +593,21 @@ impl DataGrid {
 
     /// `uniform_list` bunu yalnızca görünen aralık (`range`) için çağırır.
     fn render_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let base = self.base_rows();
+        let total = self.total_rows();
+        let columns = self.result.columns.len();
         range
-            .filter_map(|ix| self.result.rows.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| {
+            .filter(|ix| *ix < total)
+            .map(|ix| {
+                let is_new = ix >= base;
+                let is_deleted = self.deleted.contains(&ix);
+                let marker = if is_new {
+                    "+".to_string()
+                } else if is_deleted {
+                    "×".to_string()
+                } else {
+                    (ix + 1).to_string()
+                };
                 div()
                     .flex()
                     .flex_row()
@@ -261,6 +615,12 @@ impl DataGrid {
                     .items_center()
                     // Okumayı kolaylaştırmak için her ikinci satır biraz farklı.
                     .when(ix % 2 == 1, |row| row.bg(theme::bg_zebra()))
+                    .when(is_new, |row| row.bg(theme::inserted_row()))
+                    .when(is_deleted, |row| {
+                        row.bg(theme::deleted_row())
+                            .text_color(theme::text_faint())
+                            .line_through()
+                    })
                     .hover(|style| style.bg(theme::hover()))
                     .child(
                         cell(ROW_NUMBER_WIDTH)
@@ -270,44 +630,90 @@ impl DataGrid {
                             .justify_end()
                             .border_r_1()
                             .border_color(theme::line())
-                            .text_color(theme::text_faint())
-                            .child((ix + 1).to_string()),
+                            .text_color(if is_new {
+                                theme::success()
+                            } else if is_deleted {
+                                theme::danger()
+                            } else {
+                                theme::text_faint()
+                            })
+                            .child(marker),
                     )
-                    .children(row.iter().zip(&self.column_widths).enumerate().map(
-                        |(column, (value, width))| {
-                            let is_null = matches!(value, Value::Null);
-                            // Sayılar sağa yaslanır: basamaklar alt alta gelir.
-                            let is_number = matches!(
-                                value,
-                                Value::Integer(_) | Value::Real(_) | Value::Numeric(_)
-                            );
-                            let is_selected = self.selected == Some((ix, column));
-                            cell(*width)
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .when(is_number, |cell| cell.justify_end())
-                                .when(is_null, |cell| {
-                                    cell.text_color(theme::text_faint()).italic()
-                                })
-                                .when(is_selected, |cell| {
-                                    cell.bg(theme::selection())
-                                        .border_1()
-                                        .border_color(theme::accent())
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        this.selected = Some((ix, column));
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(display_value(value))
-                        },
-                    ))
+                    .children(
+                        (0..columns)
+                            .zip(&self.column_widths)
+                            .map(|(column, width)| self.render_cell(ix, column, *width, cx)),
+                    )
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn render_cell(&self, row: usize, column: usize, width: f32, cx: &Context<Self>) -> AnyElement {
+        // Düzenlenen hücre: içinde metin kutusu.
+        if let Some(editor) = self
+            .editing
+            .as_ref()
+            .filter(|editor| editor.row == row && editor.column == column)
+        {
+            return div()
+                .w(px(width))
+                .flex_shrink_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .px(px(1.))
+                .child(editor.input.clone())
+                .into_any_element();
+        }
+
+        let shown = self.shown(row, column);
+        let (text, faint, is_number, changed) = match &shown {
+            Shown::Original(Value::Null) => ("NULL".to_string(), true, false, false),
+            Shown::Original(value) => (
+                display_value(value),
+                false,
+                matches!(
+                    value,
+                    Value::Integer(_) | Value::Real(_) | Value::Numeric(_)
+                ),
+                false,
+            ),
+            Shown::Changed(None) => ("NULL".to_string(), true, false, true),
+            Shown::Changed(Some(text)) => (display_text(text), false, false, true),
+            Shown::Default => ("DEFAULT".to_string(), true, false, false),
+        };
+        let is_selected = self.selected == Some((row, column));
+        cell(width)
+            .h_full()
+            .flex()
+            .items_center()
+            // Sayılar sağa yaslanır: basamaklar alt alta gelir.
+            .when(is_number, |cell| cell.justify_end())
+            .when(faint, |cell| cell.text_color(theme::text_faint()).italic())
+            .when(changed && !is_selected, |cell| {
+                cell.bg(theme::changed_cell())
+            })
+            .when(is_selected, |cell| {
+                cell.bg(theme::selection())
+                    .border_1()
+                    .border_color(theme::accent())
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // Çift tık: hücreyi düzenle. Tek tık: seç (açık düzenlemeyi kaydederek).
+                    if event.click_count >= 2 {
+                        this.start_edit(row, column, window, cx);
+                    } else {
+                        this.commit_edit(cx);
+                        this.selected = Some((row, column));
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(text)
+            .into_any_element()
     }
 
     fn render_scrollbar(&self, axis: Axis, cx: &Context<Self>) -> Option<AnyElement> {
@@ -419,13 +825,17 @@ impl Focusable for DataGrid {
 
 impl Render for DataGrid {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let row_count = self.result.rows.len();
+        let row_count = self.base_rows();
+        let list_rows = self.total_rows();
         let column_count = self.result.columns.len();
-        let footer = if self.truncated {
+        let mut footer = if self.truncated {
             format!("İlk {row_count} satır gösteriliyor, {column_count} sütun")
         } else {
             format!("{row_count} satır, {column_count} sütun")
         };
+        if !self.inserted.is_empty() {
+            footer.push_str(&format!(", {} yeni", self.inserted.len()));
+        }
         // Seçili hücrenin yeri: "satır 12, price".
         let position = self.selected.and_then(|(row, column)| {
             let name = self.result.columns.get(column)?;
@@ -436,6 +846,7 @@ impl Render for DataGrid {
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::copy_cell))
+            .on_action(cx.listener(Self::edit_cell))
             .relative()
             .size_full()
             .flex()
@@ -470,7 +881,7 @@ impl Render for DataGrid {
                             .child(
                                 uniform_list(
                                     "data-grid-rows",
-                                    row_count,
+                                    list_rows,
                                     cx.processor(|this, range: Range<usize>, _window, cx| {
                                         this.render_rows(range, cx)
                                     }),
@@ -534,6 +945,24 @@ fn thumb_geometry(axis: Axis, handle: &ScrollHandle) -> Option<(Pixels, Pixels)>
 /// Sabit genişlikte, tek satırlık, taşanı `…` ile kesen hücre.
 fn cell(width: f32) -> gpui::Div {
     div().w(px(width)).flex_shrink_0().px_2().truncate()
+}
+
+/// Bekleyen değişikliğin metni (çok satırlıysa tek satıra indirilir).
+fn display_text(text: &str) -> String {
+    if text.contains('\n') {
+        text.replace(['\r', '\n'], " ")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Bir değeri veritabanına parametre olarak gönderilecek metne çevirir (`None` = NULL).
+fn param(value: &Value) -> Result<Option<String>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Blob(_) => Err("İkili (BLOB) birincil anahtarlı satırlar düzenlenemiyor.".into()),
+        other => Ok(Some(other.to_string())),
+    }
 }
 
 /// Hücrede gösterilecek metin. Çok satırlı metinler tek satıra indirilir.

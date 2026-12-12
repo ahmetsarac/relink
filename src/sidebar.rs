@@ -1,16 +1,16 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, ElementId, EventEmitter, FontWeight, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render,
-    Rgba, Stateful, Styled, Task, Window, anchored, deferred, div, px, svg,
+    AnyElement, AppContext, ClickEvent, Context, Div, ElementId, EventEmitter, FontWeight,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
+    PromptLevel, Render, Rgba, Stateful, Styled, Task, Window, anchored, deferred, div, px, svg,
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
 use crate::assets::icon;
 use crate::connection::ConnectionConfig;
 use crate::connection::DbKind;
-use crate::db::ObjectKind;
 use crate::db::pool::Pool;
+use crate::db::{ObjectKind, TableDetails};
 use crate::storage;
 use crate::theme;
 
@@ -29,11 +29,59 @@ impl<T> LoadState<T> {
     }
 }
 
+/// Tablonun altındaki bölümler.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TableSection {
+    Columns,
+    Indexes,
+    ForeignKeys,
+}
+
+impl TableSection {
+    const ALL: [TableSection; 3] = [
+        TableSection::Columns,
+        TableSection::Indexes,
+        TableSection::ForeignKeys,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            TableSection::Columns => "Columns",
+            TableSection::Indexes => "Indexes",
+            TableSection::ForeignKeys => "Foreign Keys",
+        }
+    }
+}
+
+/// Klasördeki bir nesne. Tablolar açılabilir: yapıları (sütunlar, index'ler, yabancı
+/// anahtarlar) ilk açılışta yüklenir.
+struct ItemNode {
+    name: String,
+    expanded: bool,
+    details: LoadState<TableDetails>,
+    /// Hangi bölüm (Columns / Indexes / Foreign Keys) açık.
+    open_sections: Vec<TableSection>,
+    load_task: Option<Task<()>>,
+}
+
+impl ItemNode {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            expanded: false,
+            details: LoadState::NotLoaded,
+            // Sütunlar en çok bakılan bölüm: açık gelsin.
+            open_sections: vec![TableSection::Columns],
+            load_task: None,
+        }
+    }
+}
+
 /// Şemanın altındaki klasör: "Tables", "Views"... İçeriği ilk açılışta yüklenir.
 struct FolderNode {
     kind: ObjectKind,
     expanded: bool,
-    items: LoadState<Vec<String>>,
+    items: LoadState<Vec<ItemNode>>,
     load_task: Option<Task<()>>,
 }
 
@@ -266,7 +314,7 @@ impl Sidebar {
                 .iter()
                 .find(|folder| folder.kind == kind)
                 .and_then(|folder| match &folder.items {
-                    LoadState::Loaded(items) => items.get(ix).cloned(),
+                    LoadState::Loaded(items) => items.get(ix).map(|item| item.name.clone()),
                     _ => None,
                 });
             if let Some(table) = table {
@@ -281,7 +329,95 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// `sx` şemasının Tables klasöründeki `ix` sıradaki tablo.
+    fn table_at(&mut self, id: usize, sx: usize, ix: usize) -> Option<&mut ItemNode> {
+        let folder = self
+            .schema_at(id, sx)?
+            .folders
+            .iter_mut()
+            .find(|folder| folder.kind == ObjectKind::Table)?;
+        match &mut folder.items {
+            LoadState::Loaded(items) => items.get_mut(ix),
+            _ => None,
+        }
+    }
+
+    /// Tabloyu adıyla bulur: arka plan yüklemesi bittiğinde liste değişmiş olabilir.
+    fn table_mut(&mut self, id: usize, schema: &str, table: &str) -> Option<&mut ItemNode> {
+        match &mut self.folder_mut(id, schema, ObjectKind::Table)?.items {
+            LoadState::Loaded(items) => items.iter_mut().find(|item| item.name == table),
+            _ => None,
+        }
+    }
+
+    /// Tablonun yapısını aç/kapat; ilk açılışta yükle.
+    fn toggle_table(&mut self, id: usize, sx: usize, ix: usize, cx: &mut Context<Self>) {
+        let Some(schema) = self.schema_at(id, sx).map(|schema| schema.name.clone()) else {
+            return;
+        };
+        let Some(item) = self.table_at(id, sx, ix) else {
+            return;
+        };
+        item.expanded = !item.expanded;
+        if item.expanded && item.details.needs_load() {
+            let table = item.name.clone();
+            self.load_details(id, schema, table, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_section(
+        &mut self,
+        id: usize,
+        sx: usize,
+        ix: usize,
+        section: TableSection,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.table_at(id, sx, ix) {
+            if let Some(position) = item.open_sections.iter().position(|open| *open == section) {
+                item.open_sections.remove(position);
+            } else {
+                item.open_sections.push(section);
+            }
+        }
+        cx.notify();
+    }
+
     // ---- Yükleme ----
+
+    fn load_details(&mut self, id: usize, schema: String, table: String, cx: &mut Context<Self>) {
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let config = node.config.clone();
+        let pool = Pool::global(cx);
+        let (query_schema, query_table) = (schema.clone(), table.clone());
+        let (update_schema, update_table) = (schema.clone(), table.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(id, &config, |driver| {
+                        driver.describe_table(&query_schema, &query_table)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(item) = this.table_mut(id, &update_schema, &update_table) {
+                    item.details = match result {
+                        Ok(details) => LoadState::Loaded(details),
+                        Err(error) => LoadState::Failed(error.to_string()),
+                    };
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(item) = self.table_mut(id, &schema, &table) {
+            item.details = LoadState::Loading;
+            item.load_task = Some(task);
+        }
+    }
 
     fn load_schemas(&mut self, id: usize, cx: &mut Context<Self>) {
         let Some(node) = self.node_mut(id) else {
@@ -344,7 +480,9 @@ impl Sidebar {
                 // Beklerken bağlantı silinmiş olabilir: id ve şema adıyla ara.
                 if let Some(folder) = this.folder_mut(id, &schema_for_update, kind) {
                     folder.items = match result {
-                        Ok(items) => LoadState::Loaded(items),
+                        Ok(names) => {
+                            LoadState::Loaded(names.into_iter().map(ItemNode::new).collect())
+                        }
                         Err(error) => LoadState::Failed(error.to_string()),
                     };
                 }
@@ -491,6 +629,109 @@ impl Sidebar {
         rows
     }
 
+    /// Açılmış bir tablonun altındaki Columns / Indexes / Foreign Keys bölümleri.
+    fn render_table_details(
+        &self,
+        id: usize,
+        sx: usize,
+        ix: usize,
+        item: &ItemNode,
+        rows: &mut Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) {
+        let details = match &item.details {
+            LoadState::NotLoaded => return,
+            LoadState::Loading => {
+                rows.push(message_row(4, "Yükleniyor...", false));
+                return;
+            }
+            LoadState::Failed(error) => {
+                rows.push(message_row(4, error, true));
+                return;
+            }
+            LoadState::Loaded(details) => details,
+        };
+
+        for section in TableSection::ALL {
+            // Her bölümün satırları: (ikon, ad, ayrıntı).
+            let entries: Vec<((&'static str, Rgba), String, String)> = match section {
+                TableSection::Columns => details
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let icon = if column.primary_key {
+                            (icon::INDEX, theme::accent())
+                        } else {
+                            (icon::COLUMN, theme::icon_table())
+                        };
+                        let mut detail = column.data_type.clone();
+                        if !column.nullable && !column.primary_key {
+                            detail.push_str(", not null");
+                        }
+                        (icon, column.name.clone(), detail)
+                    })
+                    .collect(),
+                TableSection::Indexes => details
+                    .indexes
+                    .iter()
+                    .map(|index| {
+                        let detail = if index.unique {
+                            format!("({}) unique", index.columns)
+                        } else {
+                            format!("({})", index.columns)
+                        };
+                        (
+                            (icon::INDEX, theme::icon_index()),
+                            index.name.clone(),
+                            detail,
+                        )
+                    })
+                    .collect(),
+                TableSection::ForeignKeys => details
+                    .foreign_keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            (icon::LINK, theme::icon_view()),
+                            key.name.clone(),
+                            format!("{} → {}", key.columns, key.references),
+                        )
+                    })
+                    .collect(),
+            };
+            let open = item.open_sections.contains(&section);
+            rows.push(
+                tree_row(
+                    format!("t{id}-{sx}-{ix}-{section:?}"),
+                    4,
+                    Some(open),
+                    (icon::FOLDER, theme::icon_folder()),
+                    format!("{} ({})", section.label(), entries.len()),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.toggle_section(id, sx, ix, section, cx)
+                }))
+                .into_any_element(),
+            );
+            if !open {
+                continue;
+            }
+            if entries.is_empty() {
+                rows.push(message_row(5, "(boş)", false));
+            }
+            for (ex, (icon, name, detail)) in entries.into_iter().enumerate() {
+                rows.push(detail_row(
+                    format!("e{id}-{sx}-{ix}-{section:?}-{ex}"),
+                    5,
+                    icon,
+                    name,
+                    detail,
+                ));
+            }
+        }
+    }
+
     fn render_schema(
         &self,
         id: usize,
@@ -549,21 +790,36 @@ impl Sidebar {
                     rows.push(message_row(3, "(boş)", false))
                 }
                 LoadState::Loaded(items) => {
-                    for (ix, name) in items.iter().enumerate() {
+                    for (ix, item) in items.iter().enumerate() {
+                        let is_table = kind == ObjectKind::Table;
                         rows.push(
                             tree_row(
                                 format!("i{id}-{sx}-{kind:?}-{ix}"),
                                 3,
-                                None,
+                                is_table.then_some(item.expanded),
                                 item_icon(kind),
-                                name.clone(),
+                                item.name.clone(),
                                 self.selected == Some(TreeKey::Item(id, sx, kind, ix)),
                             )
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.click_item(id, sx, kind, ix, cx)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                                if !is_table {
+                                    this.click_item(id, sx, kind, ix, cx);
+                                } else if event.click_count() >= 2 {
+                                    // Çift tık: tablonun verisini sekmede aç. İlk tık yapıyı
+                                    // açıp kapamıştı; onu geri alıyoruz ki yalnızca sekme açılsın.
+                                    this.toggle_table(id, sx, ix, cx);
+                                    this.click_item(id, sx, kind, ix, cx);
+                                } else {
+                                    // Tek tık: seç ve yapısını (sütunlar...) aç/kapat.
+                                    this.selected = Some(TreeKey::Item(id, sx, kind, ix));
+                                    this.toggle_table(id, sx, ix, cx);
+                                }
                             }))
                             .into_any_element(),
                         );
+                        if is_table && item.expanded {
+                            self.render_table_details(id, sx, ix, item, rows, cx);
+                        }
                     }
                 }
             }
@@ -574,7 +830,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(250.))
+            .w(px(290.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -697,6 +953,46 @@ fn tree_row(
                 .text_color(icon_color),
         )
         .child(div().truncate().child(label))
+}
+
+/// Tıklanmayan, ayrıntılı bir yaprak satır: solda ad, yanında soluk renkte ayrıntı
+/// (sütun tipi, index sütunları...).
+fn detail_row(
+    id: impl Into<ElementId>,
+    depth: usize,
+    (icon_path, icon_color): (&'static str, Rgba),
+    label: String,
+    detail: String,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .h(px(24.))
+        .rounded_md()
+        // 12 px'lik boş ok kutusu yerine doğrudan girinti: hizalama tree_row ile aynı.
+        .pl(px(6. + depth as f32 * INDENT + 12. + 6.))
+        .pr_2()
+        .hover(|style| style.bg(theme::hover()))
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(13.))
+                .flex_shrink_0()
+                .text_color(icon_color),
+        )
+        .child(div().flex_shrink_0().child(label))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme::text_faint())
+                .child(detail),
+        )
+        .into_any_element()
 }
 
 /// Bir klasörün içindeki nesnelerin ikonu ve rengi.

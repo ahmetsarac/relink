@@ -79,6 +79,21 @@ pub fn text_selection() -> Rgba {
     rgba(0xf0b45347)
 }
 
+// ---- Bekleyen (kaydedilmemiş) değişiklikler ----
+
+/// Değiştirilmiş hücre.
+pub fn changed_cell() -> Rgba {
+    rgba(0x5cc8e026)
+}
+/// Eklenmiş (henüz kaydedilmemiş) satır.
+pub fn inserted_row() -> Rgba {
+    rgba(0x7fd1a81f)
+}
+/// Silinmek üzere işaretlenmiş satır.
+pub fn deleted_row() -> Rgba {
+    rgba(0xf2777a1f)
+}
+
 pub fn success() -> Rgba {
     rgb(0x7fd1a8)
 }

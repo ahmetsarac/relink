@@ -11,7 +11,10 @@ use postgres::types::{FromSql, Type};
 use postgres::{Client, Config, NoTls, Row};
 use postgres_native_tls::MakeTlsConnector;
 
-use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value};
+use super::{
+    ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
+    QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row, quote_identifier,
+};
 use crate::connection::{ConnectionConfig, SslMode};
 
 pub struct PostgresDriver {
@@ -120,6 +123,134 @@ impl DbDriver for PostgresDriver {
             }
         };
         self.names(sql, Some(schema))
+    }
+
+    fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetails, DbError> {
+        // Sistem kataloğundan (pg_catalog) okuyoruz: information_schema'dan daha ayrıntılı
+        // (örn. `varchar(120)` gibi tam tip yazımı) ve daha hızlı.
+        let columns = self
+            .client
+            .query(
+                "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
+                        NOT a.attnotnull, \
+                        EXISTS (SELECT 1 FROM pg_index i \
+                                WHERE i.indrelid = c.oid AND i.indisprimary \
+                                  AND a.attnum = ANY (i.indkey)) \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 \
+                   AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY a.attnum",
+                &[&schema, &table],
+            )?
+            .iter()
+            .map(|row| ColumnInfo {
+                name: row.get(0),
+                data_type: row.get(1),
+                nullable: row.get(2),
+                primary_key: row.get(3),
+            })
+            .collect();
+
+        let indexes = self
+            .client
+            .query(
+                "SELECT ic.relname::text, ix.indisunique, \
+                        array_to_string(ARRAY( \
+                          SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) \
+                          FROM generate_subscripts(ix.indkey, 1) AS k ORDER BY k), ', ') \
+                 FROM pg_index ix \
+                 JOIN pg_class ic ON ic.oid = ix.indexrelid \
+                 JOIN pg_class c ON c.oid = ix.indrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 \
+                 ORDER BY 1",
+                &[&schema, &table],
+            )?
+            .iter()
+            .map(|row| IndexInfo {
+                name: row.get(0),
+                unique: row.get(1),
+                columns: row.get(2),
+            })
+            .collect();
+
+        // Sütun adlarını sıralarıyla birleştirmek için `unnest ... WITH ORDINALITY`.
+        let foreign_keys = self
+            .client
+            .query(
+                "SELECT con.conname::text, \
+                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                         FROM unnest(con.conkey) WITH ORDINALITY AS k(num, ord) \
+                         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.num), \
+                        con.confrelid::regclass::text, \
+                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                         FROM unnest(con.confkey) WITH ORDINALITY AS k(num, ord) \
+                         JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.num) \
+                 FROM pg_constraint con \
+                 JOIN pg_class c ON c.oid = con.conrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 \
+                 ORDER BY 1",
+                &[&schema, &table],
+            )?
+            .iter()
+            .map(|row| {
+                let target: String = row.get(2);
+                let to: String = row.get(3);
+                ForeignKeyInfo {
+                    name: row.get(0),
+                    columns: row.get(1),
+                    references: format!("{target}({to})"),
+                }
+            })
+            .collect();
+
+        Ok(TableDetails {
+            columns,
+            indexes,
+            foreign_keys,
+        })
+    }
+
+    fn apply_changes(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: &[ColumnInfo],
+        changes: &[RowChange],
+    ) -> Result<usize, DbError> {
+        let table_ref = format!("{}.{}", quote_identifier(schema), quote_identifier(table));
+        // Postgres tipleri sıkı denetler: metin parametresi doğrudan integer sütuna yazılamaz.
+        // Her değeri `$n::text::<sütun tipi>` diye çeviriyoruz (tip adı `format_type`'tan).
+        let type_of = |column: &str| {
+            columns
+                .iter()
+                .find(|info| info.name == column)
+                .map(|info| info.data_type.clone())
+                .unwrap_or_else(|| "text".to_string())
+        };
+        let mut transaction = self.client.transaction()?;
+        let mut total = 0;
+        for change in changes {
+            let (sql, params) = change_sql(
+                change,
+                &table_ref,
+                &|name| quote_identifier(name),
+                &|n, column| format!("${n}::text::{}", type_of(column)),
+                "DEFAULT VALUES",
+            );
+            let params: Vec<&(dyn postgres::types::ToSql + Sync)> = params
+                .iter()
+                .map(|value| value as &(dyn postgres::types::ToSql + Sync))
+                .collect();
+            let affected = transaction.execute(&sql, &params)? as usize;
+            check_single_row(change, affected)?;
+            total += affected;
+        }
+        transaction.commit()?;
+        Ok(total)
     }
 
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError> {

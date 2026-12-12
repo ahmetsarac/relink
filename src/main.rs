@@ -9,41 +9,27 @@ mod query_tab;
 mod secrets;
 mod sidebar;
 mod storage;
+mod table_tab;
 mod text_input;
 mod theme;
 
-use data_grid::DataGrid;
 use new_connection_dialog::{DialogEvent, NewConnectionDialog};
 use sidebar::Sidebar;
 
 use app_info::{APP_ID, APP_NAME, APP_VERSION};
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size, svg,
+    AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, size, svg,
 };
 use gpui_platform::application;
 
 use crate::{
-    connection::ConnectionConfig,
-    db::{QueryOutcome, ROW_LIMIT, pool::Pool},
-    query_tab::QueryTab,
-    sidebar::SidebarEvent,
+    connection::ConnectionConfig, query_tab::QueryTab, sidebar::SidebarEvent, table_tab::TableTab,
 };
-
-enum TabState {
-    Loading,
-    Loaded(Entity<DataGrid>),
-    Failed(String),
-}
 
 /// Sekmenin içeriği: bir tablonun verisi ya da bir SQL editörü.
 enum TabKind {
-    Table {
-        schema: String,
-        table: String,
-        state: TabState,
-        _load_task: Option<Task<()>>,
-    },
+    Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
 }
 
@@ -159,68 +145,28 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         if let Some(ix) = self.tabs.iter().position(|tab| {
-            tab.connection_id == connection_id
-                && matches!(&tab.kind, TabKind::Table { schema: s, table: t, .. }
-                    if *s == schema && *t == table)
+            matches!(&tab.kind, TabKind::Table(view)
+                if view.read(cx).is_table(connection_id, &schema, &table))
         }) {
             self.active_tab = Some(ix);
             cx.notify();
             return;
         }
 
-        let tab_id = self.next_tab_id;
-        self.next_tab_id += 1;
-        let (schema_name, table_name) = (schema.clone(), table.clone());
-        let pool = Pool::global(cx);
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    pool.run(connection_id, &config, |driver| {
-                        // Adların nasıl tırnaklanacağını sürücü bilir.
-                        let sql = driver.preview_sql(&schema_name, &table_name);
-                        driver.execute(&sql, ROW_LIMIT)
-                    })
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                // Beklerken sekme kapatılmış olabilir: id ile ara.
-                let Some(TabKind::Table { state, .. }) = this
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == tab_id)
-                    .map(|tab| &mut tab.kind)
-                else {
-                    return;
-                };
-                *state = match result {
-                    Ok(QueryOutcome::Rows { result, truncated }) => {
-                        TabState::Loaded(cx.new(|cx| DataGrid::new(result, truncated, cx)))
-                    }
-                    Ok(QueryOutcome::Affected(_)) => {
-                        TabState::Failed("Tablo sorgusu satır döndürmedi.".to_string())
-                    }
-                    Err(error) => TabState::Failed(error.to_string()),
-                };
-                cx.notify();
-            })
-            .ok();
-        });
         // Varsayılan şemadaki tablolar yalın adla, diğerleri `şema.tablo` olarak görünür.
         let title = if schema == "public" || schema == "main" {
             table.clone()
         } else {
             format!("{schema}.{table}")
         };
+        let view = cx.new(|cx| TableTab::new(connection_id, config, schema, table, cx));
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
         self.tabs.push(Tab {
-            id: tab_id,
+            id,
             connection_id,
             title,
-            kind: TabKind::Table {
-                schema,
-                table,
-                state: TabState::Loading,
-                _load_task: Some(task),
-            },
+            kind: TabKind::Table(view),
         });
         self.active_tab = Some(self.tabs.len() - 1);
         cx.notify();
@@ -304,7 +250,7 @@ impl RootView {
                     .cursor_pointer()
                     .child({
                         let (path, color) = match &tab.kind {
-                            TabKind::Table { .. } => (assets::icon::TABLE, theme::icon_table()),
+                            TabKind::Table(_) => (assets::icon::TABLE, theme::icon_table()),
                             TabKind::Query(_) => (assets::icon::QUERY, theme::icon_query()),
                         };
                         svg().path(path).size(px(13.)).text_color(if active {
@@ -382,31 +328,16 @@ impl RootView {
                 )
                 .into_any_element();
         };
-        let state = match &tab.kind {
-            TabKind::Query(query) => {
-                return div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(query.clone())
-                    .into_any_element();
-            }
-            TabKind::Table { state, .. } => state,
-        };
-        match state {
-            TabState::Loading => div()
-                .p_3()
-                .text_color(theme::text_muted())
-                .child("Veri yükleniyor...")
-                .into_any_element(),
-            TabState::Failed(error) => div()
-                .p_3()
-                .text_color(theme::danger())
-                .child(error.clone())
-                .into_any_element(),
-            TabState::Loaded(grid) => div()
+        match &tab.kind {
+            TabKind::Query(query) => div()
                 .flex_1()
                 .overflow_hidden()
-                .child(grid.clone())
+                .child(query.clone())
+                .into_any_element(),
+            TabKind::Table(view) => div()
+                .flex_1()
+                .overflow_hidden()
+                .child(view.clone())
                 .into_any_element(),
         }
     }

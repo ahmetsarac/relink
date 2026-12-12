@@ -33,8 +33,18 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Submit,
+        Cancel,
     ]
 );
+
+/// Metin kutusunun dışarıya bildirdiği olaylar.
+pub enum TextInputEvent {
+    /// Kullanıcı Enter'a bastı (örn. filtreyi uygula).
+    Submit,
+    /// Kullanıcı Esc'ye bastı (örn. hücre düzenlemeden vazgeç).
+    Cancel,
+}
 
 /// Tuş bağlamaları yalnızca "TextInput" bağlamında (odak bir metin kutusundayken) geçerli.
 const CONTEXT: &str = "TextInput";
@@ -60,6 +70,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-left", Home, Some(CONTEXT)),
         KeyBinding::new("cmd-right", End, Some(CONTEXT)),
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some(CONTEXT)),
+        KeyBinding::new("enter", Submit, Some(CONTEXT)),
+        KeyBinding::new("escape", Cancel, Some(CONTEXT)),
     ]);
 }
 
@@ -79,6 +91,8 @@ pub struct TextInput {
     is_selecting: bool,
     /// Şifre alanı: her karakter `•` olarak çizilir, kopyalama kapalı.
     masked: bool,
+    /// Grid hücresi içinde kullanılan küçük boy.
+    compact: bool,
 }
 
 impl TextInput {
@@ -94,7 +108,14 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked: false,
+            compact: false,
         }
+    }
+
+    /// Grid hücresine sığan küçük boy: `TextInput::new(...).compact()`.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     /// Şifre alanı yapar: `TextInput::new(...).masked()`.
@@ -144,6 +165,16 @@ impl TextInput {
         self.content = text.into();
         self.selected_range = self.content.len()..self.content.len();
         self
+    }
+
+    /// Kutu boşken görünen soluk ipucunu değiştirir.
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
     }
 
     /// Metni dışarıdan değiştirir (örn. dosya seçiciden gelen yol). İmleç sona gider.
@@ -765,12 +796,18 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(
+                cx.listener(|_this, _: &Submit, _window, cx| cx.emit(TextInputEvent::Submit)),
+            )
+            .on_action(
+                cx.listener(|_this, _: &Cancel, _window, cx| cx.emit(TextInputEvent::Cancel)),
+            )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .h(px(30.))
-            .px_2()
+            .h(px(if self.compact { 22. } else { 30. }))
+            .px(px(if self.compact { 4. } else { 8. }))
             .flex()
             .items_center()
             .overflow_hidden()
@@ -785,6 +822,8 @@ impl Render for TextInput {
             .child(TextElement { input: cx.entity() })
     }
 }
+
+impl gpui::EventEmitter<TextInputEvent> for TextInput {}
 
 impl Focusable for TextInput {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {

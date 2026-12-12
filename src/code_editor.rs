@@ -6,6 +6,7 @@
 //! alta çizilir. Solda satır numaraları, SQL anahtar sözcükleri renkli.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -41,6 +42,8 @@ actions!(
         Copy,
         Cut,
         Run,
+        Undo,
+        Redo,
     ]
 );
 
@@ -75,6 +78,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
         KeyBinding::new("cmd-enter", Run, c),
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
     ]);
 }
 
@@ -102,7 +107,34 @@ pub struct CodeEditor {
     /// Son çizimden kalan yerleşim: fare konumunu harfe çevirmek, imleci görünür tutmak için.
     layout: Option<EditorLayout>,
     is_selecting: bool,
+    /// Geri al / yinele için geçmiş: her biri bir düzenlemeden ÖNCEKİ durum.
+    undo_stack: Vec<Snapshot>,
+    redo_stack: Vec<Snapshot>,
+    /// Son düzenlemenin türü, ne zaman olduğu ve bittiği yer: art arda yazılan harfleri
+    /// tek bir geri alma adımında toplamak için.
+    last_edit: Option<(EditKind, Instant, usize)>,
 }
+
+/// Metnin ve imlecin bir anlık kopyası.
+#[derive(Clone)]
+struct Snapshot {
+    content: String,
+    selected_range: Range<usize>,
+}
+
+/// Düzenlemenin türü. Aynı türden, art arda ve kısa aralıklarla yapılan düzenlemeler
+/// (örn. bir sözcüğü harf harf yazmak) tek adımda geri alınır.
+#[derive(Clone, Copy, PartialEq)]
+enum EditKind {
+    Insert,
+    Delete,
+    Other,
+}
+
+/// Bu süreden uzun ara verilirse yeni bir geri alma adımı başlar.
+const UNDO_GROUP_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Geçmişte en fazla bu kadar adım tutulur.
+const UNDO_LIMIT: usize = 500;
 
 struct EditorLayout {
     lines: Vec<ShapedLine>,
@@ -125,6 +157,9 @@ impl CodeEditor {
             scroll: ScrollHandle::new(),
             layout: None,
             is_selecting: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit: None,
         }
     }
 
@@ -430,6 +465,66 @@ impl CodeEditor {
         }
     }
 
+    // ---- Geri al / yinele ----
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = snapshot.content;
+        self.selected_range = snapshot.selected_range;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        // Geri almadan sonra yazılan ilk harf yeni bir adım başlatsın.
+        self.last_edit = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    /// Bir düzenlemeden hemen ÖNCE çağrılır: gerekiyorsa şimdiki durumu geçmişe ekler.
+    /// `start`/`end`: düzenlemenin metindeki başlangıcı ve bittikten sonraki imleç yeri.
+    fn record_edit(&mut self, kind: EditKind, start: usize, end: usize) {
+        let now = Instant::now();
+        // Aynı türden, kısa süre içinde ve kaldığı yerden devam eden düzenleme: önceki
+        // adımın parçası say (geçmişe yeni kayıt ekleme).
+        let continues = matches!(
+            self.last_edit,
+            Some((last_kind, at, last_end))
+                if last_kind == kind
+                    && kind != EditKind::Other
+                    && now.duration_since(at) < UNDO_GROUP_TIMEOUT
+                    && last_end == start
+        );
+        if !continues {
+            self.undo_stack.push(self.snapshot());
+            if self.undo_stack.len() > UNDO_LIMIT {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.last_edit = Some((kind, now, end));
+        // Yeni bir düzenleme yapıldı: "yinele" geçmişi artık geçersiz.
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.undo_stack.pop() {
+            self.redo_stack.push(self.snapshot());
+            self.restore(previous, window, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.snapshot());
+            self.restore(next, window, cx);
+        }
+    }
+
     fn run(&mut self, _: &Run, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(CodeEditorEvent::Run);
     }
@@ -556,6 +651,23 @@ impl EntityInputHandler for CodeEditor {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // IME ile yazılan (henüz tamamlanmamış) metin bittiğinde kaydı zaten
+        // `replace_and_mark_text_in_range` almıştı; burada tekrar kaydetme.
+        if self.marked_range.is_none() {
+            let kind = if new_text.is_empty() {
+                EditKind::Delete
+            } else if new_text.chars().count() == 1 && new_text != "\n" {
+                EditKind::Insert
+            } else {
+                EditKind::Other
+            };
+            // Silmede imleç geriye gider: "kaldığı yer" silinen aralığın başıdır.
+            let (start, end) = match kind {
+                EditKind::Delete => (range.end, range.start),
+                _ => (range.start, range.start + new_text.len()),
+            };
+            self.record_edit(kind, start, end);
+        }
         self.content.replace_range(range.clone(), new_text);
         let cursor = range.start + new_text.len();
         self.selected_range = cursor..cursor;
@@ -579,6 +691,10 @@ impl EntityInputHandler for CodeEditor {
             .map(|range| self.range_from_utf16(range))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        // IME bileşimi başlıyor: tamamı tek bir geri alma adımı olsun.
+        if self.marked_range.is_none() {
+            self.record_edit(EditKind::Other, range.start, range.start);
+        }
         self.content.replace_range(range.clone(), new_text);
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
@@ -657,6 +773,8 @@ impl Render for CodeEditor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::run))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

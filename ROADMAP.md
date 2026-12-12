@@ -7,69 +7,91 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 
 - **Bağlantılar:** ekleme, düzenleme, silme (onay penceresiyle), sağ tık menüsü,
   `connections.json` dosyasına kaydetme.
-- **Veritabanları:** SQLite ve PostgreSQL. Postgres şifreleri macOS Keychain'de duruyor.
+- **Veritabanları:** SQLite, PostgreSQL ve MySQL. Sunucu şifreleri macOS Keychain'de duruyor.
+  MySQL'de veritabanı alanı boş bırakılırsa tüm veritabanları ağaçta şema olarak görünür.
 - **Bağlantı havuzu:** her bağlantı ilk kullanımda açılıp açık tutuluyor, sonraki işlemler
   onu kullanıyor. Bağlantı koparsa bir kez kendiliğinden yeniden bağlanılıyor. Bağlantı
   düzenlenince ya da silinince kapatılıyor.
-- **TLS/SSL (Postgres):** Kapalı / Tercih et / Zorunlu / Doğrula modları; macOS'un kendi
+- **TLS/SSL (Postgres ve MySQL):** Kapalı / Tercih et / Zorunlu / Doğrula modları; macOS'un kendi
   TLS altyapısıyla. "Bağlantıyı test et" bağlantının gerçekten şifreli olup olmadığını da söylüyor.
 - **Nesne ağacı:** bağlantı → şema → Tables / Views / Indexes / Triggers. Şemalar ve
   klasörler ilk açılışta yükleniyor. Postgres'te `public`, `sales`...; SQLite'ta `main`
   (tek şema kendiliğinden açık gelir). SVG ikonlu.
+- **Tablo yapısı:** tabloya tek tıkla altında Columns (tip, NOT NULL, birincil anahtar),
+  Indexes (sütunlar, unique) ve Foreign Keys (hangi tabloya bağlandığı) açılır.
+  Çift tık tablonun verisini sekmede açar.
 - **Sekmeler:** her tablo ve her SQL editörü kendi sekmesinde açılıyor.
+- **Sıralama ve filtre (tablo sekmesi):** başlığa tıklayınca artan → azalan → sırasız;
+  üstteki `WHERE` kutusu Enter ile uygulanır. Sorgu sunucuda çalışır (tablonun tamamı
+  sıralanır); yenile düğmesi, süre ve hatada çalıştırılan SQL gösterilir. Yeniden
+  yüklemede ayarlanmış sütun genişlikleri korunur.
+- **Veri düzenleme (tablo sekmesi):** hücreye çift tık ya da Enter ile düzenleme
+  (Enter kabul, Esc vazgeç), "+ Satır", "Satırı sil", "NULL yap". Değişiklikler renkle
+  işaretlenir ve "Kaydet" ile tek transaction'da yazılır; biri bile başarısız olursa
+  hiçbiri kaydedilmez ve değişiklikler ekranda kalır. Satırlar birincil anahtarla
+  bulunur; anahtarsız tablolarda düzenleme kapalı. Bekleyen değişiklik varken yenileme,
+  sıralama ve filtre engellenir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
   ifadeyi çalıştırma. Sonuç ya satırlar, ya etkilenen satır sayısı, ya da hata olarak
-  geliyor.
+  geliyor. Geri al / yinele (⌘Z / ⇧⌘Z): art arda yazılan harfler tek adımda geri alınır.
 - **Arayüz:** kendi yazdığımız text input (IME ve şifre modu dahil), dialog ve tema
   (`theme.rs`).
 
+## Hedef
+
+DBeaver'ın **yerini tutmak**, ama onun hantallığı olmadan. Her yeni özellik şu sorudan
+geçer: *"DBeaver'da bunu her gün kullanıyor muyum?"* Evetse yapılır, sade tutulur;
+hayırsa sona bırakılır ya da hiç yapılmaz.
+
 ## Kalanlar
 
-### 1. Veritabanı bağlantısı
-- [ ] **Kendi sertifika otoritesini (CA) seçmek.** "Doğrula" modu yalnızca macOS'un
-  güvendiği sertifikaları kabul ediyor; şirket içi bir CA dosyası seçilemiyor.
-- [ ] İstemci sertifikasıyla kimlik doğrulama (mTLS).
-- [ ] **MySQL sürücüsü.** `DbDriver` trait'i hazır.
-- [ ] **Uzun süren sorguyu iptal etmek.**
-- [ ] **İşlem (transaction) kontrolü:** otomatik commit kapatma, commit ve rollback düğmeleri.
+### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
+1. [ ] **Uzun süren sorguyu iptal etmek.**
+2. [ ] **Otomatik tamamlama:** anahtar sözcükler, tablo ve sütun adları.
+3. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
+   CSV / JSON / `INSERT` olarak kopyalamak veya dosyaya yazmak.
+4. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
+5. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
+6. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+7. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+8. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
+9. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
-### 2. Nesne ağacı
-- [ ] **Postgres'e özgü klasörler:** Sequences, Functions, Data Types.
-- [ ] **Tablonun altında yapısı:** Columns / Indexes / Foreign Keys / Constraints.
-- [ ] Klasörü **yenilemek** (veritabanı değiştikten sonra listeyi tekrar yüklemek).
-- [ ] Bağlantı satırında **gecikme rozeti** (`<1 ms`).
-- [ ] Ağaçta **arama/filtre**.
-
-### 3. SQL editörü
-- [ ] **Geri al / yinele** (Cmd+Z / Cmd+Shift+Z).
-- [ ] **Otomatik tamamlama:** tablo ve sütun adları.
-- [ ] Editör ile sonuç alanı arasındaki **sınırı sürüklemek**.
-- [ ] Uzun satırlarda **yatay kaydırma**.
-- [ ] Çok satırlı `/* */` yorumlarını ve string'leri vurgulamak.
-- [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-- [ ] Birden çok ifadeyi tek seferde çalıştırmak (script modu).
-
-### 4. Veri grid'i
-- [ ] Başlığa tıklayınca **sıralama**, ve basit **filtre** (WHERE).
-- [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
-- [ ] **Hücre düzenleme** ve kaydetme. Satırı birincil anahtarla güvenle bulmak gerekiyor.
-- [ ] Çoklu hücre/satır seçimi.
-- [ ] Sonucu **CSV / JSON olarak dışa aktarmak**.
-- [ ] Tablo sekmesinde **Veri / Yapı** alt sekmeleri.
-
-### 5. Uygulama
-- [ ] **Menü çubuğu ve kısayollar:** Cmd+T yeni sorgu, Cmd+W sekme kapat, Cmd+Q çıkış.
-- [ ] Dialog'da **Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş**.
-- [ ] Pencere boyutunu, açık sekmeleri ve sidebar genişliğini **hatırlamak**.
-- [ ] Sidebar genişliğini **sürükleyerek değiştirmek**.
-- [ ] **`.app` paketi ve ikon.** İmzalı bir paket, Keychain izninin her derlemede
-  yeniden sorulmasını da önler.
+### Faz 2 — İyileştirmeler
+- [ ] Düzenlemede: çok satırlı metin / JSON için büyük düzenleyici, tarih seçici,
+  birden çok satırı birlikte silmek, sekme kapanırken kaydedilmemiş değişiklik uyarısı.
+- [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.
+- [ ] Editörde birden çok ifadeyi tek seferde çalıştırmak (script modu), birden çok sonuç.
+- [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
+- [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
+- [ ] Sidebar'da kesilen adlar için ipucu (tooltip).
+- [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.
+- [ ] Editörde uzun satırlar için yatay kaydırma; çok satırlı `/* */` vurgusu.
+- [ ] Pencere boyutunu ve açık sekmeleri hatırlamak.
+- [ ] Dialog'da Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş.
+- [ ] Bağlantı formundaki metin kutularında da geri al / yinele.
+- [ ] Bağlantı satırında gecikme rozeti (`<1 ms`).
+- [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
+- [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
 - [ ] Projeye **LICENSE** dosyası eklemek.
+
+### Bilinçli olarak yapmayacaklarımız (en azından şimdilik)
+Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
+- Eklenti (plugin) sistemi.
+- ER diyagramı **editörü** (ileride en fazla salt-okunur bir ilişki görünümü).
+- Veri / şema karşılaştırma ve senkronizasyon sihirbazları.
+- Görev zamanlayıcı, veri üreteci (mock data), raporlama.
+- Onlarca veritabanı sürücüsü: SQLite, PostgreSQL ve MySQL'e odaklanıyoruz.
+- Excel / PDF gibi ağır dışa aktarım biçimleri (CSV ve JSON yeterli).
 
 ## Bilinen sorunlar
 
+- MySQL, `UPDATE` sonrasında "eşleşen" değil "gerçekten değişen" satır sayısını bildirir:
+  değeri aynı kalan satırlar sayılmaz (örn. `SET name = name` → 0 satır).
+- MySQL'de satır sınırına ulaşan çok büyük bir sorguda, kalan satırlar sunucudan okunup
+  atılır; bu birkaç saniye sürebilir.
 - Bir bağlantı aynı anda tek bir iş yapabiliyor: uzun süren bir sorgu çalışırken aynı
   bağlantının klasörlerini açmak, sorgu bitene kadar bekler.
 - Postgres'te tanınmayan tipler (`int4range`, diziler...) `<tip_adı>` olarak gösteriliyor.
@@ -99,8 +121,18 @@ docker run -d --name relink-pg-ssl -e POSTGRES_PASSWORD=relink-test \
   -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
 ```
 
+MySQL 8 (port 53306, kullanıcı `root`, şifre `relink-test`, kendinden imzalı SSL ile):
+
+```bash
+docker run -d --name relink-mysql-test -e MYSQL_ROOT_PASSWORD=relink-test \
+  -e MYSQL_DATABASE=relink -p 53306:3306 mysql:8.0
+```
+
+Not: `docker exec ... mysql` ile Türkçe veri eklerken `--default-character-set=utf8mb4`
+verin; yoksa istemci latin1 kullanır ve harfler bozuk kaydedilir.
+
 Kaldırmak için:
 
 ```bash
-docker rm -f relink-pg-test relink-pg-ssl
+docker rm -f relink-pg-test relink-pg-ssl relink-mysql-test
 ```

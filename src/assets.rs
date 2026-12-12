@@ -21,6 +21,9 @@ pub mod icon {
     pub const QUERY: &str = "icons/query.svg";
     pub const PLAY: &str = "icons/play.svg";
     pub const SCHEMA: &str = "icons/schema.svg";
+    pub const COLUMN: &str = "icons/column.svg";
+    pub const LINK: &str = "icons/link.svg";
+    pub const REFRESH: &str = "icons/refresh.svg";
 }
 
 /// (yol, içerik) çiftleri. `include_bytes!` yolu bu kaynak dosyaya göre çözer.
@@ -45,6 +48,9 @@ const FILES: &[(&str, &[u8])] = &[
     (icon::QUERY, include_bytes!("../assets/icons/query.svg")),
     (icon::PLAY, include_bytes!("../assets/icons/play.svg")),
     (icon::SCHEMA, include_bytes!("../assets/icons/schema.svg")),
+    (icon::COLUMN, include_bytes!("../assets/icons/column.svg")),
+    (icon::LINK, include_bytes!("../assets/icons/link.svg")),
+    (icon::REFRESH, include_bytes!("../assets/icons/refresh.svg")),
 ];
 
 pub struct Assets;

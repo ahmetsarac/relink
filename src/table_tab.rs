@@ -1,0 +1,527 @@
+//! Bir tablonun verisini gösteren sekme: üstte filtre (`WHERE`) çubuğu, altta grid.
+//!
+//! Sıralama ve filtre **sunucuda** yapılır: sorgu `WHERE ... ORDER BY ...` ile yeniden
+//! çalıştırılır. Böylece yalnızca ekrandaki 10.000 satır değil, tablonun tamamı sıralanır.
+//!
+//! Birincil anahtarı olan tablolarda veri düzenlenebilir: değişiklikler önce grid'de
+//! bekler, "Kaydet" ile tek bir transaction içinde veritabanına yazılır.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, Context, Entity, Subscription, Task, Window, div, prelude::*, px, svg};
+
+use crate::assets::icon;
+use crate::connection::ConnectionConfig;
+use crate::data_grid::{DataGrid, DataGridEvent};
+use crate::db::pool::Pool;
+use crate::db::{ColumnInfo, QueryOutcome, ROW_LIMIT, TableDetails};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme;
+
+enum State {
+    Loading,
+    Loaded(Entity<DataGrid>),
+    Failed(String),
+}
+
+pub struct TableTab {
+    connection_id: usize,
+    config: ConnectionConfig,
+    schema: String,
+    table: String,
+    filter_input: Entity<TextInput>,
+    /// Uygulanmış (son çalıştırılan) filtre; kutuda yazan henüz uygulanmamış olabilir.
+    applied_filter: String,
+    /// Sıralama: (sütun adı, artan mı).
+    sort: Option<(String, bool)>,
+    state: State,
+    /// Son yüklemenin süresi ve çalıştırılan SQL (araç çubuğunda gösterilir).
+    last_run: Option<(Duration, String)>,
+    load_task: Option<Task<()>>,
+    grid_subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<Subscription>,
+    /// Tablonun sütunları (tipleri ve birincil anahtar bilgisiyle); kaydederken gerekir.
+    columns: Vec<ColumnInfo>,
+    /// Birincil anahtar sütunlarının sonuçtaki sıraları. Boşsa düzenleme kapalı.
+    key_columns: Vec<usize>,
+    /// Kullanıcıya kısa bir bilgi: (mesaj, hata mı).
+    notice: Option<(String, bool)>,
+    save_task: Option<Task<()>>,
+}
+
+impl TableTab {
+    pub fn new(
+        connection_id: usize,
+        config: ConnectionConfig,
+        schema: String,
+        table: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter_input = cx.new(|cx| TextInput::new("WHERE koşulu, örn. id > 10", cx));
+        let subscription = cx.subscribe(&filter_input, |this, _input, event, cx| match event {
+            TextInputEvent::Submit => this.apply_filter(cx),
+            TextInputEvent::Cancel => {}
+        });
+        let mut tab = Self {
+            connection_id,
+            config,
+            schema,
+            table,
+            filter_input,
+            applied_filter: String::new(),
+            sort: None,
+            state: State::Loading,
+            last_run: None,
+            load_task: None,
+            grid_subscriptions: Vec::new(),
+            _subscriptions: vec![subscription],
+            columns: Vec::new(),
+            key_columns: Vec::new(),
+            notice: None,
+            save_task: None,
+        };
+        tab.load(cx);
+        tab
+    }
+
+    pub fn is_table(&self, connection_id: usize, schema: &str, table: &str) -> bool {
+        self.connection_id == connection_id && self.schema == schema && self.table == table
+    }
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.applied_filter = self.filter_input.read(cx).text().trim().to_string();
+        self.load(cx);
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.apply_filter(cx);
+    }
+
+    /// Başlığa tıklanınca: aynı sütunda artan → azalan → sırasız; yeni sütunda artan.
+    fn toggle_sort(&mut self, column: usize, cx: &mut Context<Self>) {
+        let State::Loaded(grid) = &self.state else {
+            return;
+        };
+        let Some(name) = grid.read(cx).column_names().get(column).cloned() else {
+            return;
+        };
+        self.sort = match self.sort.take() {
+            Some((current, true)) if current == name => Some((name, false)),
+            Some((current, false)) if current == name => None,
+            _ => Some((name, true)),
+        };
+        self.load(cx);
+    }
+
+    fn grid(&self) -> Option<&Entity<DataGrid>> {
+        match &self.state {
+            State::Loaded(grid) => Some(grid),
+            _ => None,
+        }
+    }
+
+    fn pending_count(&self, cx: &gpui::App) -> usize {
+        self.grid()
+            .map(|grid| grid.read(cx).change_count())
+            .unwrap_or(0)
+    }
+
+    /// Sorguyu (filtre ve sıralamayla) arka planda çalıştırır. Kaydedilmemiş değişiklik
+    /// varsa çalıştırmaz: yeniden yükleme onları kaybettirirdi.
+    fn load(&mut self, cx: &mut Context<Self>) {
+        if self.pending_count(cx) > 0 {
+            self.notice = Some((
+                "Önce değişiklikleri kaydedin ya da vazgeçin.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.reload(cx);
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let pool = Pool::global(cx);
+        let (connection_id, config) = (self.connection_id, self.config.clone());
+        let (schema, table) = (self.schema.clone(), self.table.clone());
+        let filter = self.applied_filter.clone();
+        let sort = self.sort.clone();
+
+        // Yeniden yüklerken eski grid'in sütun genişliklerini sakla: aynı sütunlar gelirse
+        // kullanıcının ayarladığı genişlikler kaybolmasın.
+        let previous = match &self.state {
+            State::Loaded(grid) => {
+                let grid = grid.read(cx);
+                Some((grid.column_names().to_vec(), grid.column_widths().to_vec()))
+            }
+            _ => None,
+        };
+
+        self.state = State::Loading;
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let (result, elapsed, sql) = cx
+                .background_spawn(async move {
+                    let started = Instant::now();
+                    // `pool.run` işlemi gerekirse iki kez çalıştırabilsin diye `Fn` closure
+                    // ister; `Fn` dışarıdaki bir değişkeni değiştiremez. `RefCell` bu
+                    // değişikliğe derleme yerine çalışma anında izin verir.
+                    let ran = RefCell::new(String::new());
+                    let result = pool.run(connection_id, &config, |driver| {
+                        // Yapı (birincil anahtar, tipler) düzenleme için gerekli.
+                        let details = driver.describe_table(&schema, &table)?;
+                        let order = sort.as_ref().map(|(column, asc)| (column.as_str(), *asc));
+                        let sql = driver.select_sql(&schema, &table, Some(&filter), order);
+                        *ran.borrow_mut() = sql.clone();
+                        Ok((details, driver.execute(&sql, ROW_LIMIT)?))
+                    });
+                    (result, started.elapsed(), ran.into_inner())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.last_run = Some((elapsed, sql));
+                this.state = match result {
+                    Ok((details, QueryOutcome::Rows { result, truncated })) => {
+                        let TableDetails { columns, .. } = details;
+                        // Birincil anahtar sütunlarının hepsi sonuçta olmalı (SELECT * ile olur).
+                        let key_columns: Vec<usize> = columns
+                            .iter()
+                            .filter(|column| column.primary_key)
+                            .filter_map(|column| {
+                                result.columns.iter().position(|name| *name == column.name)
+                            })
+                            .collect();
+                        let key_count = columns.iter().filter(|c| c.primary_key).count();
+                        let editable = key_count > 0 && key_columns.len() == key_count;
+                        this.columns = columns;
+                        this.key_columns = key_columns;
+                        let sorted_column = this.sort.as_ref().and_then(|(name, asc)| {
+                            result
+                                .columns
+                                .iter()
+                                .position(|column| column == name)
+                                .map(|ix| (ix, *asc))
+                        });
+                        let widths = previous
+                            .filter(|(names, _)| *names == result.columns)
+                            .map(|(_, widths)| widths);
+                        let grid = cx.new(|cx| {
+                            let grid = DataGrid::new(result, truncated, cx)
+                                .sortable(sorted_column)
+                                .editable(editable);
+                            match widths {
+                                Some(widths) => grid.with_column_widths(widths),
+                                None => grid,
+                            }
+                        });
+                        this.grid_subscriptions = vec![
+                            cx.subscribe(&grid, |this, _grid, event, cx| match event {
+                                DataGridEvent::SortRequested(column) => {
+                                    this.toggle_sort(*column, cx)
+                                }
+                            }),
+                            // Grid'de bir şey değişince (bekleyen değişiklik sayısı) araç
+                            // çubuğu da yeniden çizilsin.
+                            cx.observe(&grid, |_this, _grid, cx| cx.notify()),
+                        ];
+                        State::Loaded(grid)
+                    }
+                    Ok((_, QueryOutcome::Affected(_))) => {
+                        State::Failed("Tablo sorgusu satır döndürmedi.".to_string())
+                    }
+                    Err(error) => State::Failed(error.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    // ---- Düzenleme ----
+
+    /// Bekleyen değişiklikleri tek bir transaction ile veritabanına yazar.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid().cloned() else {
+            return;
+        };
+        grid.update(cx, |grid, cx| grid.commit_edit(cx));
+        let changes = match grid.read(cx).pending_changes(&self.key_columns) {
+            Ok(changes) if changes.is_empty() => return,
+            Ok(changes) => changes,
+            Err(error) => {
+                self.notice = Some((error, true));
+                cx.notify();
+                return;
+            }
+        };
+        let pool = Pool::global(cx);
+        let (connection_id, config) = (self.connection_id, self.config.clone());
+        let (schema, table) = (self.schema.clone(), self.table.clone());
+        let columns = self.columns.clone();
+        self.notice = Some(("Kaydediliyor...".to_string(), false));
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(connection_id, &config, |driver| {
+                        driver.apply_changes(&schema, &table, &columns, &changes)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(rows) => {
+                        this.notice = Some((format!("Kaydedildi: {rows} satır."), false));
+                        // Değişiklikler artık veritabanında: grid'i temizle ve tazesini getir
+                        // (varsayılan değerler, otomatik artan id'ler...).
+                        grid.update(cx, |grid, cx| grid.discard_changes(cx));
+                        this.reload(cx);
+                    }
+                    // Hata: hiçbir şey kaydedilmedi; değişiklikler grid'de durur, düzeltilebilir.
+                    Err(error) => this.notice = Some((error.to_string(), true)),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        if let Some(grid) = self.grid().cloned() {
+            grid.update(cx, |grid, cx| grid.discard_changes(cx));
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Grid'in altındaki düzenleme çubuğu: satır ekle/sil, NULL, Kaydet / Vazgeç.
+    fn render_edit_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let grid = self.grid()?;
+        let (editable, has_selection, pending) = {
+            let grid = grid.read(cx);
+            (
+                grid.is_editable(),
+                grid.has_selection(),
+                grid.change_count(),
+            )
+        };
+        let grid_for = |grid: &Entity<DataGrid>| grid.clone();
+
+        let mut bar = div()
+            .h(px(36.))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .bg(theme::bg_panel())
+            .border_t_1()
+            .border_color(theme::line())
+            .text_xs();
+
+        if !editable {
+            bar = bar.child(
+                div()
+                    .text_color(theme::text_faint())
+                    .child("Birincil anahtarı olmayan tablo: düzenleme kapalı."),
+            );
+        } else {
+            let add = grid_for(grid);
+            let null = grid_for(grid);
+            let delete = grid_for(grid);
+            bar = bar
+                .child(
+                    toolbar_button("add-row", "+ Satır")
+                        .on_click(move |_, _, cx| add.update(cx, |grid, cx| grid.add_row(cx))),
+                )
+                .child(
+                    toolbar_button("delete-row", "Satırı sil")
+                        .when(!has_selection, |button| button.opacity(0.5))
+                        .on_click(move |_, _, cx| {
+                            delete.update(cx, |grid, cx| grid.toggle_delete_selected(cx))
+                        }),
+                )
+                .child(
+                    toolbar_button("set-null", "NULL yap")
+                        .when(!has_selection, |button| button.opacity(0.5))
+                        .on_click(move |_, _, cx| {
+                            null.update(cx, |grid, cx| grid.set_selected_null(cx))
+                        }),
+                );
+        }
+
+        bar = bar
+            .child(div().flex_1())
+            .children(self.notice.as_ref().map(|(text, error)| {
+                div()
+                    .truncate()
+                    .text_color(if *error {
+                        theme::danger()
+                    } else {
+                        theme::success()
+                    })
+                    .child(text.clone())
+            }));
+
+        if editable && pending == 0 && self.notice.is_none() {
+            bar = bar.child(
+                div()
+                    .text_color(theme::text_faint())
+                    .child("Düzenlemek için hücreye çift tıklayın"),
+            );
+        }
+        if pending > 0 {
+            bar = bar
+                .child(
+                    div()
+                        .text_color(theme::accent())
+                        .child(format!("{pending} değişiklik")),
+                )
+                .child(
+                    toolbar_button("discard", "Vazgeç")
+                        .on_click(cx.listener(|this, _event, _window, cx| this.discard(cx))),
+                )
+                .child(
+                    div()
+                        .id("save")
+                        .h(px(26.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .bg(theme::accent())
+                        .text_color(theme::text_on_accent())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::accent_hover()))
+                        .on_click(cx.listener(|this, _event, _window, cx| this.save(cx)))
+                        .child("Kaydet"),
+                );
+        }
+        Some(bar)
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let has_filter = !self.applied_filter.is_empty();
+        div()
+            .h(px(40.))
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .bg(theme::bg_panel())
+            .border_b_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if has_filter {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child("WHERE"),
+            )
+            .child(div().flex_1().child(self.filter_input.clone()))
+            .child(
+                toolbar_button("apply-filter", "Uygula")
+                    .on_click(cx.listener(|this, _event, _window, cx| this.apply_filter(cx))),
+            )
+            .when(has_filter, |bar| {
+                bar.child(
+                    toolbar_button("clear-filter", "Temizle")
+                        .on_click(cx.listener(|this, _event, _window, cx| this.clear_filter(cx))),
+                )
+            })
+            .child(
+                div()
+                    .id("reload-table")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _event, _window, cx| this.load(cx)))
+                    .child(
+                        svg()
+                            .path(icon::REFRESH)
+                            .size(px(14.))
+                            .text_color(theme::text_muted()),
+                    ),
+            )
+            .children(self.last_run.as_ref().map(|(elapsed, _)| {
+                div()
+                    .text_xs()
+                    .text_color(theme::text_faint())
+                    .child(format!("{} ms", elapsed.as_millis()))
+            }))
+    }
+
+    fn render_body(&self) -> AnyElement {
+        match &self.state {
+            State::Loading => div()
+                .p_3()
+                .text_color(theme::text_muted())
+                .child("Veri yükleniyor...")
+                .into_any_element(),
+            State::Failed(error) => div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_color(theme::danger()).child(error.clone()))
+                .children(self.last_run.as_ref().map(|(_, sql)| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_faint())
+                        .font_family(theme::DATA_FONT)
+                        .child(sql.clone())
+                }))
+                .into_any_element(),
+            State::Loaded(grid) => div()
+                .flex_1()
+                .overflow_hidden()
+                .child(grid.clone())
+                .into_any_element(),
+        }
+    }
+}
+
+fn toolbar_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(28.))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(theme::line_strong())
+        .bg(theme::bg_raised())
+        .text_xs()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover()))
+        .child(label)
+}
+
+impl Render for TableTab {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(self.render_toolbar(cx))
+            .child(self.render_body())
+            .children(self.render_edit_bar(cx))
+    }
+}

@@ -1,4 +1,7 @@
-use super::{DbDriver, DbError, ObjectKind, QueryOutcome, QueryResult, Value};
+use super::{
+    ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
+    QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
@@ -45,6 +48,109 @@ impl DbDriver for SqliteDriver {
         let rows = stmt.query_map([type_name], |row| row.get(0))?;
         let names = rows.collect::<Result<Vec<String>, _>>()?;
         Ok(names)
+    }
+
+    fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetails, DbError> {
+        // pragma_* "tablo değerli fonksiyonlar": PRAGMA komutlarını SELECT ile sorgulamayı
+        // sağlar, böylece tablo adını `?1` parametresiyle güvenle verebiliriz. İkinci
+        // argüman şemadır (main ya da ATTACH edilmiş bir veritabanı).
+        let mut stmt = self.conn.prepare(
+            "SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1, ?2) ORDER BY cid",
+        )?;
+        let columns = stmt
+            .query_map([table, schema], |row| {
+                let data_type: String = row.get(1)?;
+                Ok(ColumnInfo {
+                    name: row.get(0)?,
+                    // SQLite'ta tip yazmak zorunlu değil; boşsa "(tipsiz)" diyelim.
+                    data_type: if data_type.is_empty() {
+                        "(tipsiz)".into()
+                    } else {
+                        data_type
+                    },
+                    nullable: row.get::<_, i64>(2)? == 0,
+                    primary_key: row.get::<_, i64>(3)? > 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT il.name, il.\"unique\", \
+                    (SELECT group_concat(ii.name, ', ') FROM pragma_index_info(il.name, ?2) ii) \
+             FROM pragma_index_list(?1, ?2) il ORDER BY il.name",
+        )?;
+        let indexes = stmt
+            .query_map([table, schema], |row| {
+                Ok(IndexInfo {
+                    name: row.get(0)?,
+                    unique: row.get::<_, i64>(1)? != 0,
+                    columns: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Bir yabancı anahtar birden çok sütundan oluşabilir: aynı `id`'li satırları birleştir.
+        let mut stmt = self.conn.prepare(
+            "SELECT id, \"table\", group_concat(\"from\", ', '), group_concat(\"to\", ', ') \
+             FROM (SELECT * FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq) \
+             GROUP BY id ORDER BY id",
+        )?;
+        let foreign_keys = stmt
+            .query_map([table, schema], |row| {
+                let id: i64 = row.get(0)?;
+                let target: String = row.get(1)?;
+                let to: Option<String> = row.get(3)?;
+                Ok(ForeignKeyInfo {
+                    // SQLite yabancı anahtarlara ad vermez; sıra numarasıyla anıyoruz.
+                    name: format!("fk_{id}"),
+                    columns: row.get(2)?,
+                    // `to` boşsa hedef tablonun birincil anahtarı kastedilir.
+                    references: match to {
+                        Some(to) => format!("{target}({to})"),
+                        None => target,
+                    },
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(TableDetails {
+            columns,
+            indexes,
+            foreign_keys,
+        })
+    }
+
+    fn apply_changes(
+        &mut self,
+        schema: &str,
+        table: &str,
+        _columns: &[ColumnInfo],
+        changes: &[RowChange],
+    ) -> Result<usize, DbError> {
+        let table_ref = format!(
+            "{}.{}",
+            super::quote_identifier(schema),
+            super::quote_identifier(table)
+        );
+        // Transaction `commit` edilmeden düşürülürse (örn. `?` ile erken dönüşte) otomatik
+        // olarak geri alınır.
+        let transaction = self.conn.transaction()?;
+        let mut total = 0;
+        for change in changes {
+            let (sql, params) = change_sql(
+                change,
+                &table_ref,
+                &|name| super::quote_identifier(name),
+                // SQLite: ?1, ?2... Tipleri SQLite kendisi çevirir ("5" → INTEGER sütunda 5).
+                &|n, _| format!("?{n}"),
+                "DEFAULT VALUES",
+            );
+            let affected = transaction.execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+            check_single_row(change, affected)?;
+            total += affected;
+        }
+        transaction.commit()?;
+        Ok(total)
     }
 
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError> {
