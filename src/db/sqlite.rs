@@ -1,4 +1,4 @@
-use super::{DbDriver, DbError, QueryResult, Value};
+use super::{DbDriver, DbError, ObjectKind, QueryResult, Value};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 
@@ -14,13 +14,24 @@ impl SqliteDriver {
 }
 
 impl DbDriver for SqliteDriver {
-    fn list_tables(&mut self) -> Result<Vec<String>, DbError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?; // 2) sorguyu hazırla (SQL burada ayrıştırılır)
-        let rows = stmt.query_map([], |row| row.get(0))?; // 3) çalıştır; her satırdan 0. sütunu al
-        let tables = rows.collect::<Result<Vec<String>, _>>()?;
-        Ok(tables)
+    fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError> {
+        // sqlite_master'daki `type` sütununun değerleri.
+        let type_name = match kind {
+            ObjectKind::Table => "table",
+            ObjectKind::View => "view",
+            ObjectKind::Index => "index",
+            ObjectKind::Trigger => "trigger",
+        };
+        // `sqlite_` ile başlayanlar SQLite'ın kendi iç nesneleri (örn. sqlite_autoindex_...).
+        // `_` LIKE'ta "herhangi bir karakter" demek; ESCAPE ile düz alt çizgi olarak arıyoruz.
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type = ?1 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+             ORDER BY name",
+        )?;
+        let rows = stmt.query_map([type_name], |row| row.get(0))?;
+        let names = rows.collect::<Result<Vec<String>, _>>()?;
+        Ok(names)
     }
 
     fn query(&mut self, sql: &str) -> Result<QueryResult, DbError> {

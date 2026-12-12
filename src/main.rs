@@ -1,15 +1,18 @@
 mod app_info;
 mod connection;
 mod db;
+mod new_connection_dialog;
 mod sidebar;
 mod storage;
+mod text_input;
 
+use new_connection_dialog::{DialogEvent, NewConnectionDialog};
 use sidebar::Sidebar;
 
 use app_info::{APP_ID, APP_NAME, APP_VERSION};
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, Subscription, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 
@@ -29,6 +32,8 @@ struct RootView {
     _subscriptions: Vec<Subscription>,
     data: DataState,
     data_task: Option<Task<()>>,
+    dialog: Option<Entity<NewConnectionDialog>>,
+    dialog_subscription: Option<Subscription>,
 }
 
 impl RootView {
@@ -40,6 +45,10 @@ impl RootView {
             SidebarEvent::ConnectionSelected(connection) => {
                 this.selected = Some(connection.clone());
                 cx.notify();
+            }
+            SidebarEvent::AddConnectionRequested => this.open_dialog(None, cx),
+            SidebarEvent::EditConnectionRequested { id, config } => {
+                this.open_dialog(Some((*id, config.clone())), cx)
             }
             SidebarEvent::ConnectionRemoved => {
                 this.selected = None;
@@ -59,7 +68,45 @@ impl RootView {
             _subscriptions: vec![subscription],
             data: DataState::Idle,
             data_task: None,
+            dialog: None,
+            dialog_subscription: None,
         }
+    }
+
+    /// `editing` doluysa var olan bağlantıyı düzenleme modunda, boşsa yeni bağlantı için açar.
+    fn open_dialog(&mut self, editing: Option<(usize, ConnectionConfig)>, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| match editing {
+            Some((id, config)) => NewConnectionDialog::edit(id, &config, cx),
+            None => NewConnectionDialog::new(cx),
+        });
+        let subscription = cx.subscribe(&dialog, |this, _dialog, event, cx| match event {
+            DialogEvent::Cancelled => this.close_dialog(cx),
+            DialogEvent::Created(config) => {
+                let config = config.clone();
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.add_connection(config, cx));
+                this.close_dialog(cx);
+            }
+            DialogEvent::Updated { id, config } => {
+                let (id, config) = (*id, config.clone());
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.update_connection(id, config, cx));
+                // Sağ taraf eski ayara göre yüklenmiş olabilir; temizle.
+                this.selected = None;
+                this.data = DataState::Idle;
+                this.data_task = None;
+                this.close_dialog(cx);
+            }
+        });
+        self.dialog = Some(dialog);
+        self.dialog_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.dialog_subscription = None;
+        cx.notify();
     }
 
     fn load_table(&mut self, table: String, cx: &mut Context<Self>) {
@@ -109,6 +156,7 @@ impl Render for RootView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(0x1e1e1e))
@@ -143,12 +191,26 @@ impl Render for RootView {
                     .px_2()
                     .child(format!("v{APP_VERSION}")),
             )
+            .when_some(self.dialog.clone(), |root, dialog| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x00000099))
+                        .occlude()
+                        .child(dialog),
+                )
+            })
     }
 }
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     application().run(|cx: &mut App| {
+        text_input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
             WindowOptions {

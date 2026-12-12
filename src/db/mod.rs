@@ -40,8 +40,38 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
+/// Ağaçta klasör olarak gösterilen nesne türleri.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Table,
+    View,
+    Index,
+    Trigger,
+}
+
+impl ObjectKind {
+    /// Ağaçta bu sırayla gösterilir.
+    pub const ALL: [ObjectKind; 4] = [
+        ObjectKind::Table,
+        ObjectKind::View,
+        ObjectKind::Index,
+        ObjectKind::Trigger,
+    ];
+
+    /// Klasörün ekranda görünen adı.
+    pub fn label(self) -> &'static str {
+        match self {
+            ObjectKind::Table => "Tables",
+            ObjectKind::View => "Views",
+            ObjectKind::Index => "Indexes",
+            ObjectKind::Trigger => "Triggers",
+        }
+    }
+}
+
 pub trait DbDriver: Send {
-    fn list_tables(&mut self) -> Result<Vec<String>, DbError>;
+    /// Verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
+    fn list_objects(&mut self, kind: ObjectKind) -> Result<Vec<String>, DbError>;
     fn query(&mut self, sql: &str) -> Result<QueryResult, DbError>;
 }
 
