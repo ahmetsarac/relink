@@ -12,6 +12,7 @@ mod storage;
 mod table_tab;
 mod text_input;
 mod theme;
+mod value_editor;
 
 use new_connection_dialog::{DialogEvent, NewConnectionDialog};
 use sidebar::Sidebar;
@@ -416,6 +417,7 @@ fn main() {
             text_input::bind_keys(cx);
             data_grid::bind_keys(cx);
             code_editor::bind_keys(cx);
+            value_editor::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             cx.open_window(
                 WindowOptions {

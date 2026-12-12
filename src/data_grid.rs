@@ -34,7 +34,7 @@ use crate::db::{QueryResult, RowChange, Value};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
-actions!(data_grid, [CopyCell, EditCell]);
+actions!(data_grid, [CopyCell, EditCell, OpenValueEditor]);
 
 const CONTEXT: &str = "DataGrid";
 
@@ -43,10 +43,13 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopyCell, Some(CONTEXT)),
         KeyBinding::new("enter", EditCell, Some(CONTEXT)),
+        KeyBinding::new("shift-enter", OpenValueEditor, Some(CONTEXT)),
     ]);
 }
 
 const ROW_HEIGHT: f32 = 24.;
+/// Bundan uzun değerler çift tıklanınca hücrede değil büyük düzenleyicide açılır.
+const LONG_VALUE: usize = 120;
 const HEADER_HEIGHT: f32 = 30.;
 const FOOTER_HEIGHT: f32 = 24.;
 /// Satır numarası sütununun genişliği.
@@ -84,6 +87,9 @@ pub enum DataGridEvent {
     /// Başlığına tıklanan sütun (sıra numarası). Sıralamayı grid'in sahibi yapar
     /// (tablo sekmesi sorguyu `ORDER BY` ile yeniden çalıştırır).
     SortRequested(usize),
+    /// Hücre büyük düzenleyicide açılmak isteniyor (çift tık uzun/çok satırlı değerde,
+    /// ya da ⇧↵). Pencereyi grid'in sahibi açar.
+    ValueEditorRequested { row: usize, column: usize },
 }
 
 pub struct DataGrid {
@@ -252,7 +258,8 @@ impl DataGrid {
         // Satır ekranın dışındaysa (örn. seçip kaydırdıktan sonra Enter) oraya kay: grid
         // yalnızca görünen satırları çizer. `Nearest` görünen satırda hiç kaydırmaz;
         // `Center` her seferinde ortalar ve tıklanan satır imlecin altından kayardı.
-        self.rows_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        self.rows_scroll
+            .scroll_to_item(row, ScrollStrategy::Nearest);
         let input = cx.new(|cx| TextInput::new("", cx).compact().with_text(text));
         let subscription = cx.subscribe_in(&input, window, |this, _input, event, window, cx| {
             match event {
@@ -421,9 +428,79 @@ impl DataGrid {
         Ok(changes)
     }
 
+    /// Hücrenin şu an gösterilen değeri: `Some(None)` = NULL. İkili veride `None`.
+    pub fn cell_value(&self, row: usize, column: usize) -> Option<Option<String>> {
+        if row >= self.total_rows() || column >= self.result.columns.len() {
+            return None;
+        }
+        match self.shown(row, column) {
+            Shown::Original(Value::Blob(_)) => None,
+            Shown::Original(Value::Null) | Shown::Changed(None) => Some(None),
+            Shown::Original(value) => Some(Some(value.to_string())),
+            Shown::Changed(Some(text)) => Some(Some(text.to_string())),
+            Shown::Default => Some(Some(String::new())),
+        }
+    }
+
+    /// Bu hücre düzenlenebilir mi (tablo düzenlenebilir, satır silinmek üzere değil)?
+    pub fn can_edit(&self, row: usize) -> bool {
+        self.editable && row < self.total_rows() && !self.deleted.contains(&row)
+    }
+
+    /// Dışarıdan (büyük düzenleyiciden) gelen değeri bekleyen değişikliklere yazar.
+    pub fn set_cell_value(
+        &mut self,
+        row: usize,
+        column: usize,
+        value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_edit(row) && column < self.result.columns.len() {
+            self.set_cell(row, column, value, cx);
+        }
+    }
+
+    pub fn selected(&self) -> Option<(usize, usize)> {
+        self.selected
+    }
+
+    fn open_value_editor(&mut self, _: &OpenValueEditor, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        if let Some((row, column)) = self.selected {
+            if self.cell_value(row, column).is_some() {
+                cx.emit(DataGridEvent::ValueEditorRequested { row, column });
+            }
+        }
+    }
+
+    /// Çift tık: kısa değer hücrenin içinde, uzun ya da çok satırlı değer büyük
+    /// düzenleyicide açılır. Düzenlenemeyen grid'de büyük düzenleyici yalnızca okumak için.
+    fn double_click(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(value) = self.cell_value(row, column) else {
+            return;
+        };
+        let long = value
+            .as_deref()
+            .is_some_and(|text| text.contains('\n') || text.chars().count() > LONG_VALUE);
+        if long || !self.can_edit(row) {
+            self.commit_edit(cx);
+            self.selected = Some((row, column));
+            cx.emit(DataGridEvent::ValueEditorRequested { row, column });
+            cx.notify();
+        } else {
+            self.start_edit(row, column, window, cx);
+        }
+    }
+
     fn edit_cell(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((row, column)) = self.selected {
-            self.start_edit(row, column, window, cx);
+            self.double_click(row, column, window, cx);
         }
     }
 
@@ -708,7 +785,7 @@ impl DataGrid {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     // Çift tık: hücreyi düzenle. Tek tık: seç (açık düzenlemeyi kaydederek).
                     if event.click_count >= 2 {
-                        this.start_edit(row, column, window, cx);
+                        this.double_click(row, column, window, cx);
                     } else {
                         this.commit_edit(cx);
                         this.selected = Some((row, column));
@@ -851,6 +928,7 @@ impl Render for DataGrid {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::edit_cell))
+            .on_action(cx.listener(Self::open_value_editor))
             .relative()
             .size_full()
             .flex()

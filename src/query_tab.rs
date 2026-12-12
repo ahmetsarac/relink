@@ -10,10 +10,11 @@ use gpui::{
 use crate::assets::icon;
 use crate::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::connection::ConnectionConfig;
-use crate::data_grid::DataGrid;
+use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
 use crate::db::{QueryOutcome, ROW_LIMIT};
 use crate::theme;
+use crate::value_editor::ValueEditor;
 
 enum Outcome {
     /// Henüz bir şey çalıştırılmadı.
@@ -33,6 +34,9 @@ pub struct QueryTab {
     elapsed: Option<Duration>,
     run_task: Option<Task<()>>,
     _subscription: Subscription,
+    grid_subscription: Option<Subscription>,
+    /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
+    value_viewer: Option<(Entity<ValueEditor>, Subscription)>,
 }
 
 impl QueryTab {
@@ -49,6 +53,8 @@ impl QueryTab {
             elapsed: None,
             run_task: None,
             _subscription: subscription,
+            grid_subscription: None,
+            value_viewer: None,
         }
     }
 
@@ -80,7 +86,14 @@ impl QueryTab {
                 this.elapsed = Some(elapsed);
                 this.outcome = match result {
                     Ok(QueryOutcome::Rows { result, truncated }) => {
-                        Outcome::Rows(cx.new(|cx| DataGrid::new(result, truncated, cx)))
+                        let grid = cx.new(|cx| DataGrid::new(result, truncated, cx));
+                        this.grid_subscription =
+                            Some(cx.subscribe(&grid, |this, grid, event, cx| {
+                                if let DataGridEvent::ValueEditorRequested { row, column } = event {
+                                    this.view_value(&grid, *row, *column, cx);
+                                }
+                            }));
+                        Outcome::Rows(grid)
                     }
                     Ok(QueryOutcome::Affected(count)) => Outcome::Affected(count),
                     Err(error) => Outcome::Failed(error.to_string()),
@@ -89,6 +102,28 @@ impl QueryTab {
             })
             .ok();
         }));
+        cx.notify();
+    }
+
+    /// Uzun ya da çok satırlı bir değeri büyük pencerede gösterir (salt okunur).
+    fn view_value(
+        &mut self,
+        grid: &Entity<DataGrid>,
+        row: usize,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let grid = grid.read(cx);
+        let Some(value) = grid.cell_value(row, column) else {
+            return;
+        };
+        let name = grid.column_names().get(column).cloned().unwrap_or_default();
+        let viewer = cx.new(|cx| ValueEditor::new(name, String::new(), value, true, cx));
+        let subscription = cx.subscribe(&viewer, |this, _viewer, _event, cx| {
+            this.value_viewer = None;
+            cx.notify();
+        });
+        self.value_viewer = Some((viewer, subscription));
         cx.notify();
     }
 
@@ -194,6 +229,7 @@ impl Render for QueryTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -216,5 +252,18 @@ impl Render for QueryTab {
                     .overflow_hidden()
                     .child(self.render_outcome()),
             )
+            .when_some(self.value_viewer.as_ref(), |root, (viewer, _)| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::overlay())
+                        .occlude()
+                        .child(viewer.clone()),
+                )
+            })
     }
 }

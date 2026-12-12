@@ -9,7 +9,9 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Context, Entity, Subscription, Task, Window, div, prelude::*, px, svg};
+use gpui::{
+    AnyElement, Context, Entity, Focusable, Subscription, Task, Window, div, prelude::*, px, svg,
+};
 
 use crate::assets::icon;
 use crate::connection::ConnectionConfig;
@@ -18,6 +20,7 @@ use crate::db::pool::Pool;
 use crate::db::{ColumnInfo, QueryOutcome, ROW_LIMIT, TableDetails};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
+use crate::value_editor::{ValueEditor, ValueEditorEvent};
 
 enum State {
     Loading,
@@ -48,6 +51,10 @@ pub struct TableTab {
     /// Kullanıcıya kısa bir bilgi: (mesaj, hata mı).
     notice: Option<(String, bool)>,
     save_task: Option<Task<()>>,
+    /// Açık büyük değer düzenleyicisi: (pencere, satır, sütun, abonelik).
+    value_editor: Option<(Entity<ValueEditor>, usize, usize, Subscription)>,
+    /// Düzenleyici kapanınca klavye odağı grid'e dönsün (bir sonraki çizimde).
+    refocus_grid: bool,
 }
 
 impl TableTab {
@@ -80,6 +87,8 @@ impl TableTab {
             key_columns: Vec::new(),
             notice: None,
             save_task: None,
+            value_editor: None,
+            refocus_grid: false,
         };
         tab.load(cx);
         tab
@@ -221,6 +230,9 @@ impl TableTab {
                                 DataGridEvent::SortRequested(column) => {
                                     this.toggle_sort(*column, cx)
                                 }
+                                DataGridEvent::ValueEditorRequested { row, column } => {
+                                    this.open_value_editor(*row, *column, cx)
+                                }
                             }),
                             // Grid'de bir şey değişince (bekleyen değişiklik sayısı) araç
                             // çubuğu da yeniden çizilsin.
@@ -241,6 +253,52 @@ impl TableTab {
     }
 
     // ---- Düzenleme ----
+
+    /// Hücreyi büyük düzenleyicide açar. Tablo düzenlenemiyorsa yalnızca okumak için.
+    fn open_value_editor(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid().cloned() else {
+            return;
+        };
+        let (value, read_only, name) = {
+            let grid = grid.read(cx);
+            let Some(value) = grid.cell_value(row, column) else {
+                return;
+            };
+            let name = grid.column_names().get(column).cloned().unwrap_or_default();
+            (value, !grid.can_edit(row), name)
+        };
+        let data_type = self
+            .columns
+            .iter()
+            .find(|info| info.name == name)
+            .map(|info| info.data_type.clone())
+            .unwrap_or_default();
+        let editor = cx.new(|cx| ValueEditor::new(name, data_type, value, read_only, cx));
+        let subscription = cx.subscribe(&editor, move |this, _editor, event, cx| {
+            if let ValueEditorEvent::Apply(value) = event {
+                if let Some(grid) = this.grid().cloned() {
+                    grid.update(cx, |grid, cx| {
+                        grid.set_cell_value(row, column, value.clone(), cx)
+                    });
+                }
+            }
+            this.value_editor = None;
+            this.refocus_grid = true;
+            cx.notify();
+        });
+        self.value_editor = Some((editor, row, column, subscription));
+        cx.notify();
+    }
+
+    fn open_selected_in_value_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid().cloned() else {
+            return;
+        };
+        grid.update(cx, |grid, cx| grid.commit_edit(cx));
+        if let Some((row, column)) = grid.read(cx).selected() {
+            self.open_value_editor(row, column, cx);
+        }
+    }
 
     /// Bekleyen değişiklikleri tek bir transaction ile veritabanına yazar.
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -351,6 +409,13 @@ impl TableTab {
                         .on_click(move |_, _, cx| {
                             null.update(cx, |grid, cx| grid.set_selected_null(cx))
                         }),
+                )
+                .child(
+                    toolbar_button("open-value", "Düzenleyicide aç ⇧↵")
+                        .when(!has_selection, |button| button.opacity(0.5))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_selected_in_value_editor(cx)),
+                        ),
                 );
         }
 
@@ -514,14 +579,35 @@ fn toolbar_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui:
 }
 
 impl Render for TableTab {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus_grid) {
+            if let Some(grid) = self.grid() {
+                let focus = grid.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+        }
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(self.render_toolbar(cx))
             .child(self.render_body())
             .children(self.render_edit_bar(cx))
+            // Büyük düzenleyici: sekmenin üstünde, arkası karartılmış.
+            .when_some(self.value_editor.as_ref(), |root, (editor, ..)| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::overlay())
+                        .occlude()
+                        .child(editor.clone()),
+                )
+            })
     }
 }

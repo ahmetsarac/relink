@@ -4,7 +4,11 @@
 //! sistemi giriş arayüzü (`EntityInputHandler`) + metni kendisi çizen bir `Element`.
 //! Farkı: metin satırlara bölünür, her satır ayrı şekillendirilir (`shape_line`) ve alt
 //! alta çizilir. Solda satır numaraları, SQL anahtar sözcükleri renkli.
+//!
+//! `plain()` ile düz metin editörü olur (vurgu yok); tablo hücresindeki uzun değerleri
+//! düzenleyen pencere bunu kullanır. Uzun satırlar yatay kaydırılır.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -12,8 +16,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontStyle, GlobalElementId,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, Rgba, ScrollHandle, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    Window, actions, div, fill, point, prelude::*, px, relative, size,
+    Pixels, Point, Rgba, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
 use crate::theme;
@@ -113,6 +117,17 @@ pub struct CodeEditor {
     /// Son düzenlemenin türü, ne zaman olduğu ve bittiği yer: art arda yazılan harfleri
     /// tek bir geri alma adımında toplamak için.
     last_edit: Option<(EditKind, Instant, usize)>,
+    /// Düz metin modu: SQL vurgusu yok.
+    plain: bool,
+    placeholder: SharedString,
+    /// Yatay kaydırma (piksel, ≥ 0). Dikey kaydırmayı gpui yapıyor; yataydakini biz,
+    /// çünkü metni kendimiz çiziyoruz. `Cell`: çizim sırasında (`&self` ile) güncellenir.
+    scroll_x: Cell<f32>,
+    /// İmleç hareket etti: bir sonraki çizimde yatayda görünür alana alınsın.
+    reveal_x: Cell<bool>,
+    /// En uzun satırın genişliği ve görünen metin alanının genişliği (son çizimden).
+    content_width: Cell<f32>,
+    visible_width: Cell<f32>,
 }
 
 /// Metnin ve imlecin bir anlık kopyası.
@@ -160,18 +175,45 @@ impl CodeEditor {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit: None,
+            plain: false,
+            placeholder: PLACEHOLDER.into(),
+            scroll_x: Cell::new(0.),
+            reveal_x: Cell::new(false),
+            content_width: Cell::new(0.),
+            visible_width: Cell::new(0.),
         }
     }
 
-    #[cfg(test)]
+    /// Düz metin modu: vurgu yok, kendi boşken-ipucu.
+    pub fn plain(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.plain = true;
+        self.placeholder = placeholder.into();
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }
 
-    #[cfg(test)]
+    /// Metni baştan koyar (geri alma geçmişi de sıfırlanır).
     pub fn set_text(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
         self.content = text.to_string();
+        let cursor = cursor.min(self.content.len());
         self.selected_range = cursor..cursor;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit = None;
+        self.scroll_x.set(0.);
+        cx.notify();
+    }
+
+    /// Metni geri alınabilir tek bir düzenleme olarak değiştirir (örn. JSON biçimlendirme).
+    pub fn replace_all(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.record_edit(EditKind::Other, 0, text.len());
+        self.content = text.to_string();
+        self.selected_range = 0..0;
+        self.scroll_x.set(0.);
+        self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
 
@@ -313,6 +355,8 @@ impl CodeEditor {
 
     /// İmleç görünen alanın dışındaysa kaydırarak içeri alır.
     fn ensure_cursor_visible(&self) {
+        // Yatay kısım bir sonraki çizimde yapılır: o anda satırın şekli kesin bilinir.
+        self.reveal_x.set(true);
         let Some(layout) = &self.layout else {
             return;
         };
@@ -527,6 +571,26 @@ impl CodeEditor {
 
     fn run(&mut self, _: &Run, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(CodeEditorEvent::Run);
+    }
+
+    /// Yatay tekerlek / trackpad: metni sağa-sola kaydırır.
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(window.line_height());
+        let dx = f32::from(delta.x);
+        if dx == 0. {
+            return;
+        }
+        let max = (self.content_width.get() - self.visible_width.get() + 24.).max(0.);
+        let next = (self.scroll_x.get() - dx).clamp(0., max);
+        if next != self.scroll_x.get() {
+            self.scroll_x.set(next);
+            cx.notify();
+        }
     }
 
     // ---- Fare ----
@@ -779,6 +843,7 @@ impl Render for CodeEditor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .size_full()
             .bg(theme::bg_sunken())
             .font_family(theme::DATA_FONT)
@@ -789,6 +854,8 @@ impl Render for CodeEditor {
                     .id("code-editor-scroll")
                     .size_full()
                     .overflow_y_scroll()
+                    // Yatay hareket dikey kaydırmaya çevrilmesin; onu biz işliyoruz.
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .child(CodeElement {
                         editor: cx.entity(),
@@ -850,10 +917,6 @@ impl Element for CodeElement {
         let editor = self.editor.read(cx);
         let style = window.text_style();
         let font_size = px(FONT_SIZE);
-        let text_origin = point(
-            bounds.left() + px(GUTTER_WIDTH),
-            bounds.top() + px(PADDING_Y),
-        );
         let (cursor_line, cursor_col) = editor.line_col(editor.cursor_offset());
 
         let mut lines = Vec::new();
@@ -865,7 +928,11 @@ impl Element for CodeElement {
                 .map(|next| next - 1)
                 .unwrap_or(editor.content.len());
             let text = &editor.content[*start..end];
-            let runs = highlight_runs(text, &style.font());
+            let runs = if editor.plain {
+                vec![run(text.len(), &style.font(), theme::text())]
+            } else {
+                highlight_runs(text, &style.font())
+            };
             lines.push(window.text_system().shape_line(
                 SharedString::from(text.to_string()),
                 font_size,
@@ -890,16 +957,42 @@ impl Element for CodeElement {
         // Boşken: soluk bir ipucu (gerçek içerik değil, yalnızca çizim).
         if editor.content.is_empty() {
             lines[0] = window.text_system().shape_line(
-                SharedString::from(PLACEHOLDER),
+                editor.placeholder.clone(),
                 font_size,
                 &[run(
-                    PLACEHOLDER.len(),
+                    editor.placeholder.len(),
                     &style.font(),
                     theme::syntax_comment(),
                 )],
                 None,
             );
         }
+
+        // Yatay kaydırma: en uzun satıra göre sınırla; imleç hareket ettiyse onu göster.
+        let visible = f32::from(bounds.size.width) - GUTTER_WIDTH - 12.;
+        let content_width = lines
+            .iter()
+            .map(|l| f32::from(l.width()))
+            .fold(0., f32::max);
+        editor.visible_width.set(visible);
+        editor.content_width.set(content_width);
+        let mut scroll_x = editor
+            .scroll_x
+            .get()
+            .min((content_width - visible + 24.).max(0.));
+        if editor.reveal_x.replace(false) && !editor.content.is_empty() {
+            let x = f32::from(lines[cursor_line].x_for_index(cursor_col));
+            if x < scroll_x {
+                scroll_x = (x - 24.).max(0.);
+            } else if x > scroll_x + visible {
+                scroll_x = x - visible + 24.;
+            }
+        }
+        editor.scroll_x.set(scroll_x);
+        let text_origin = point(
+            bounds.left() + px(GUTTER_WIDTH - scroll_x),
+            bounds.top() + px(PADDING_Y),
+        );
 
         // Seçim: başlangıç ile bitiş arasındaki her satır için bir dikdörtgen.
         let mut selections = Vec::new();
@@ -974,35 +1067,14 @@ impl Element for CodeElement {
             cx,
         );
 
-        // Satır numarası şeridi.
-        window.paint_quad(fill(
-            Bounds::new(
-                bounds.origin,
-                size(px(GUTTER_WIDTH - 10.), bounds.size.height),
-            ),
-            theme::bg_app(),
-        ));
-
         for selection in prepaint.selections.drain(..) {
             window.paint_quad(selection);
         }
 
         let line_height = px(LINE_HEIGHT);
         let origin = prepaint.text_origin;
-        for (ix, (line, number)) in prepaint.lines.iter().zip(&prepaint.numbers).enumerate() {
+        for (ix, line) in prepaint.lines.iter().enumerate() {
             let y = origin.y + px(ix as f32 * LINE_HEIGHT);
-            // Numaralar sağa yaslı: şeridin sağ kenarından 18 px içeride biter.
-            let number_x = bounds.left() + px(GUTTER_WIDTH - 18.) - number.width();
-            number
-                .paint(
-                    point(number_x, y),
-                    line_height,
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .ok();
             line.paint(
                 point(origin.x, y),
                 line_height,
@@ -1018,6 +1090,37 @@ impl Element for CodeElement {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
+        }
+
+        // Satır numarası şeridi metnin ÜSTÜNE çizilir: sola kaydırılan metin altında kalır.
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin,
+                size(px(GUTTER_WIDTH - 4.), bounds.size.height),
+            ),
+            theme::bg_sunken(),
+        ));
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin,
+                size(px(GUTTER_WIDTH - 10.), bounds.size.height),
+            ),
+            theme::bg_app(),
+        ));
+        for (ix, number) in prepaint.numbers.iter().enumerate() {
+            let y = origin.y + px(ix as f32 * LINE_HEIGHT);
+            // Numaralar sağa yaslı: şeridin sağ kenarından 18 px içeride biter.
+            let number_x = bounds.left() + px(GUTTER_WIDTH - 18.) - number.width();
+            number
+                .paint(
+                    point(number_x, y),
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .ok();
         }
 
         let lines = std::mem::take(&mut prepaint.lines);

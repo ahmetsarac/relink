@@ -31,6 +31,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   hiçbiri kaydedilmez ve değişiklikler ekranda kalır. Satırlar birincil anahtarla
   bulunur; anahtarsız tablolarda düzenleme kapalı. Bekleyen değişiklik varken yenileme,
   sıralama ve filtre engellenir.
+- **Büyük değer düzenleyici:** çok satırlı ya da uzun (120+ karakter) değere çift tık,
+  veya ⇧↵ / "Düzenleyicide aç" ile açılır. Satır numaralı editör, yatay kaydırma, geri
+  al / yinele, NULL seçeneği (yazınca kalkar), JSON'u biçimlendir / tek satıra indir
+  (anahtar sırası korunur), ⌘↵ uygular, Esc kapatır. Sorgu sonuçlarında ve anahtarsız
+  tablolarda salt okunur açılır.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -60,15 +65,15 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 9. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
-- [ ] Düzenlemede: çok satırlı metin / JSON için büyük düzenleyici, tarih seçici,
-  birden çok satırı birlikte silmek, sekme kapanırken kaydedilmemiş değişiklik uyarısı.
+- [ ] Düzenlemede: tarih seçici, birden çok satırı birlikte silmek, sekme kapanırken
+  kaydedilmemiş değişiklik uyarısı; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.
 - [ ] Editörde birden çok ifadeyi tek seferde çalıştırmak (script modu), birden çok sonuç.
 - [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
 - [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
 - [ ] Sidebar'da kesilen adlar için ipucu (tooltip).
 - [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.
-- [ ] Editörde uzun satırlar için yatay kaydırma; çok satırlı `/* */` vurgusu.
+- [ ] Editörde çok satırlı `/* */` vurgusu; uzun satırlarda yatay kaydırma çubuğu.
 - [ ] Pencere boyutunu ve açık sekmeleri hatırlamak.
 - [ ] Dialog'da Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş.
 - [ ] Bağlantı formundaki metin kutularında da geri al / yinele.
