@@ -13,13 +13,20 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::{connection::ConnectionConfig, sidebar::SidebarEvent};
+use crate::{connection::ConnectionConfig, db::QueryResult, sidebar::SidebarEvent};
 
 enum TablesState {
     Idle,                // henüz bir şey istenmedi
     Loading,             // istendi, bekleniyor
     Loaded(Vec<String>), // geldi
     Failed(String),      // hata oldu (mesajıyla birlikte)
+}
+
+enum DataState {
+    Idle,
+    Loading,
+    Loaded(QueryResult),
+    Failed(String),
 }
 
 /// Ana pencerenin kök görünümü. İleride sidebar, sorgu editörü vb. buraya gelecek.
@@ -30,6 +37,8 @@ struct RootView {
     tables: TablesState,
     /// Devam eden tablo yükleme görevi. Yeni bir görev yazıldığında eskisi silinir ve iptal olur.
     load_task: Option<Task<()>>,
+    data: DataState,
+    data_task: Option<Task<()>>,
 }
 
 impl RootView {
@@ -67,19 +76,74 @@ impl RootView {
             _subscriptions: vec![subscription],
             tables: TablesState::Idle,
             load_task: None,
+            data: DataState::Idle,
+            data_task: None,
         }
     }
 
-    fn render_tables(&self) -> AnyElement {
+    fn load_table(&mut self, table: String, cx: &mut Context<Self>) {
+        let Some(config) = self.selected.clone() else {
+            return;
+        };
+        let sql = format!("SELECT * FROM \"{}\" LIMIT 200", table.replace('"', "\"\""));
+        self.data = DataState::Loading;
+        self.data_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    db::connect(&config).and_then(|mut driver| driver.query(&sql))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.data = match result {
+                    Ok(data) => DataState::Loaded(data),
+                    Err(error) => DataState::Failed(error.to_string()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn render_tables(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.tables {
             TablesState::Idle => div().into_any_element(),
             TablesState::Loading => div().child("Yükleniyor...").into_any_element(),
             TablesState::Loaded(tables) => div()
                 .flex()
                 .flex_col()
-                .children(tables.iter().map(|table| div().pl_4().child(table.clone())))
+                .children(tables.iter().enumerate().map(|(ix, table)| {
+                    let name = table.clone();
+                    div()
+                        .id(ix)
+                        .pl_4()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x2a2d2e)))
+                        .child(table.clone())
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.load_table(name.clone(), cx);
+                        }))
+                }))
                 .into_any_element(),
             TablesState::Failed(error) => div()
+                .text_color(rgb(0xf48771))
+                .child(error.clone())
+                .into_any_element(),
+        }
+    }
+
+    fn render_data(&self) -> AnyElement {
+        match &self.data {
+            DataState::Idle => div().into_any_element(),
+            DataState::Loading => div().child("Veri yukleniyor...").into_any_element(),
+            DataState::Loaded(result) => div()
+                .child(format!(
+                    "{} sutun {} satir",
+                    result.columns.len(),
+                    result.rows.len()
+                ))
+                .into_any_element(),
+            DataState::Failed(error) => div()
                 .text_color(rgb(0xf48771))
                 .child(error.clone())
                 .into_any_element(),
@@ -88,7 +152,7 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -114,7 +178,8 @@ impl Render for RootView {
                                 }
                                 None => "Bir bağlantı seçin".to_string(),
                             })
-                            .child(self.render_tables()),
+                            .child(self.render_tables(cx))
+                            .child(self.render_data()),
                     ),
             )
             .child(
