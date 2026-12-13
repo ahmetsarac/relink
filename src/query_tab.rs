@@ -1218,8 +1218,8 @@ impl QueryTab {
                     .text_color(theme::text_muted())
                     .child(
                         svg()
-                            .path(icon::DATABASE)
-                            .size(px(13.))
+                            .path(icon::for_kind(&self.config.kind))
+                            .size(px(14.))
                             .text_color(theme::icon_database()),
                     )
                     .child(self.config.name.clone())

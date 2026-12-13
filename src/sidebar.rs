@@ -785,9 +785,12 @@ impl Sidebar {
                     format!("c{id}"),
                     0,
                     Some(node.expanded),
-                    (icon::DATABASE, theme::icon_database()),
+                    (icon::for_kind(&node.config.kind), theme::icon_database()),
                     format!("{} ({})", node.config.name, node.config.kind),
                     self.selected == Some(TreeKey::Connection(id)),
+                    Some(Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.click_connection(id, cx)
+                    }))),
                 )
                 .when_some(
                     crate::badge::connection_badge(&node.config),
@@ -811,9 +814,15 @@ impl Sidebar {
                             .child(text),
                     )
                 })
-                .on_click(
-                    cx.listener(move |this, _event, _window, cx| this.click_connection(id, cx)),
-                )
+                // Tek tık seçer, çift tık açar/kapatır.
+                .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                    if event.click_count() >= 2 {
+                        this.click_connection(id, cx);
+                    } else {
+                        this.selected = Some(TreeKey::Connection(id));
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -946,9 +955,14 @@ impl Sidebar {
                     (icon::FOLDER, theme::icon_folder()),
                     format!("{} ({})", section.label(), entries.len()),
                     false,
+                    Some(Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_section(id, sx, ix, section, cx)
+                    }))),
                 )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.toggle_section(id, sx, ix, section, cx)
+                .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                    if event.click_count() >= 2 {
+                        this.toggle_section(id, sx, ix, section, cx)
+                    }
                 }))
                 .into_any_element(),
             );
@@ -1008,8 +1022,18 @@ impl Sidebar {
                 (icon::SCHEMA, theme::icon_schema()),
                 schema.name.clone(),
                 self.selected == Some(TreeKey::Schema(id, sx)),
+                Some(Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.click_schema(id, sx, cx)
+                }))),
             )
-            .on_click(cx.listener(move |this, _event, _window, cx| this.click_schema(id, sx, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                if event.click_count() >= 2 {
+                    this.click_schema(id, sx, cx);
+                } else {
+                    this.selected = Some(TreeKey::Schema(id, sx));
+                    cx.notify();
+                }
+            }))
             .into_any_element(),
         );
         if !schema_open {
@@ -1038,12 +1062,18 @@ impl Sidebar {
                     (icon::FOLDER, theme::icon_folder()),
                     label,
                     self.selected == Some(TreeKey::Folder(id, sx, kind)),
-                )
-                .on_click(
-                    cx.listener(move |this, _event, _window, cx| {
+                    Some(Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.click_folder(id, sx, kind, cx)
-                    }),
+                    }))),
                 )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                    if event.click_count() >= 2 {
+                        this.click_folder(id, sx, kind, cx);
+                    } else {
+                        this.selected = Some(TreeKey::Folder(id, sx, kind));
+                        cx.notify();
+                    }
+                }))
                 .into_any_element(),
             );
             if !folder_open {
@@ -1071,25 +1101,21 @@ impl Sidebar {
                                 item_icon(kind),
                                 item.name.clone(),
                                 self.selected == Some(TreeKey::Item(id, sx, kind, ix)),
+                                // Tablonun yapısı (sütunlar...) yalnızca okla açılır.
+                                is_table.then(|| {
+                                    Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.toggle_table(id, sx, ix, cx)
+                                    }))
+                                        as Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>
+                                }),
                             )
+                            // Tek tık seçer; çift tık açar (tablo/görünüm: veri, diğerleri: tanım).
                             .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
-                                if !is_table {
-                                    // Tek tık seçer; çift tık açar (görünüm: veri, diğerleri: tanım).
-                                    this.selected = Some(TreeKey::Item(id, sx, kind, ix));
-                                    if event.click_count() >= 2 {
-                                        this.click_item(id, sx, kind, ix, cx);
-                                    }
-                                    cx.notify();
-                                } else if event.click_count() >= 2 {
-                                    // Çift tık: tablonun verisini sekmede aç. İlk tık yapıyı
-                                    // açıp kapamıştı; onu geri alıyoruz ki yalnızca sekme açılsın.
-                                    this.toggle_table(id, sx, ix, cx);
+                                this.selected = Some(TreeKey::Item(id, sx, kind, ix));
+                                if event.click_count() >= 2 {
                                     this.click_item(id, sx, kind, ix, cx);
-                                } else {
-                                    // Tek tık: seç ve yapısını (sütunlar...) aç/kapat.
-                                    this.selected = Some(TreeKey::Item(id, sx, kind, ix));
-                                    this.toggle_table(id, sx, ix, cx);
                                 }
+                                cx.notify();
                             }))
                             .into_any_element(),
                         );
@@ -1129,29 +1155,9 @@ impl Render for Sidebar {
                     .child(div().flex_1().child("Bağlantılar"))
                     .child(
                         div()
-                            .id("open-settings")
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()))
-                            .tooltip(crate::tooltip::text_tooltip("Ayarlar (⌘,)"))
-                            .child(
-                                svg()
-                                    .path(icon::SETTINGS)
-                                    .size(px(13.))
-                                    .text_color(theme::text_muted()),
-                            )
-                            .on_click(cx.listener(|_this, _event, _window, cx| {
-                                cx.emit(SidebarEvent::SettingsRequested)
-                            })),
-                    )
-                    .child(
-                        div()
                             .id("refresh-tree")
                             .size(px(22.))
+                            .tooltip(crate::tooltip::text_tooltip("Bağlantıyı yenile"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1172,6 +1178,7 @@ impl Render for Sidebar {
                         div()
                             .id("add-connection")
                             .size(px(22.))
+                            .tooltip(crate::tooltip::text_tooltip("Yeni bağlantı (⌘N)"))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1203,6 +1210,39 @@ impl Render for Sidebar {
                     .restrict_scroll_to_axis()
                     .children(self.render_rows(cx)),
             )
+            // En altta, bağlantılardan ayrı: uygulamanın genel ayarları.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .p_1()
+                    .border_t_1()
+                    .border_color(theme::line())
+                    .child(
+                        div()
+                            .id("open-settings")
+                            .h(px(28.))
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_color(theme::text_muted())
+                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                            .child(
+                                svg()
+                                    .path(icon::SETTINGS)
+                                    .size(px(14.))
+                                    .text_color(theme::text_faint()),
+                            )
+                            .child(div().flex_1().child("Ayarlar"))
+                            .child(div().text_xs().text_color(theme::text_faint()).child("⌘,"))
+                            .on_click(cx.listener(|_this, _event, _window, cx| {
+                                cx.emit(SidebarEvent::SettingsRequested)
+                            })),
+                    ),
+            )
             .when_some(
                 self.context_menu
                     .as_ref()
@@ -1229,13 +1269,16 @@ const INDENT: f32 = 14.;
 
 /// Ağacın tek bir satırı. `expanded`: `Some(açık mı)` ise ok gösterir, `None` ise
 /// yaprak satırdır (ok yerine boşluk, hizalama bozulmasın diye).
+/// `toggle`: oka tıklanınca çağrılır (açar/kapatır). Satırın kendisine tek tık yalnızca
+/// seçer; bunu çağıran taraf `on_click` ile ekler.
 fn tree_row(
-    id: impl Into<ElementId>,
+    id: String,
     depth: usize,
     expanded: Option<bool>,
     (icon_path, icon_color): (&'static str, Rgba),
     label: String,
     selected: bool,
+    toggle: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
 ) -> Stateful<Div> {
     let chevron = match expanded {
         Some(true) => Some(icon::CHEVRON_DOWN),
@@ -1243,7 +1286,7 @@ fn tree_row(
         None => None,
     };
     div()
-        .id(id)
+        .id(gpui::SharedString::from(id.clone()))
         .flex()
         .flex_row()
         .items_center()
@@ -1256,17 +1299,29 @@ fn tree_row(
         .when(selected, |row| row.bg(theme::selection()))
         .when(!selected, |row| row.hover(|style| style.bg(theme::hover())))
         // Ok yoksa (yaprak satır) aynı genişlikte boş bir kutu: ikonlar hizalı kalsın.
+        // Ok kendi tıklamasını alır ve satıra iletmez (açma/kapama ile seçme ayrı).
         .child(
             div()
-                .size(px(12.))
+                .id(gpui::SharedString::from(format!("{id}-toggle")))
+                .size(px(16.))
                 .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
                 .when_some(chevron, |slot, path| {
-                    slot.child(
+                    slot.hover(|style| style.bg(theme::line_strong())).child(
                         svg()
                             .path(path)
                             .size(px(12.))
                             .text_color(theme::text_muted()),
                     )
+                })
+                .when_some(toggle, |slot, toggle| {
+                    slot.on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        toggle(event, window, cx);
+                    })
                 }),
         )
         .child(
@@ -1300,8 +1355,8 @@ fn detail_row(
         .gap_1p5()
         .h(px(24.))
         .rounded_md()
-        // 12 px'lik boş ok kutusu yerine doğrudan girinti: hizalama tree_row ile aynı.
-        .pl(px(6. + depth as f32 * INDENT + 12. + 6.))
+        // 16 px'lik boş ok kutusu yerine doğrudan girinti: hizalama tree_row ile aynı.
+        .pl(px(6. + depth as f32 * INDENT + 16. + 6.))
         .pr_2()
         .hover(|style| style.bg(theme::hover()))
         .child(
@@ -1339,8 +1394,8 @@ fn item_icon(kind: ObjectKind) -> (&'static str, Rgba) {
 /// Tıklanamayan bilgi satırı: "Yükleniyor...", hata mesajı, "(boş)".
 fn message_row(depth: usize, text: &str, is_error: bool) -> AnyElement {
     div()
-        // 18 = ok kutusu (12) + boşluk (6); ikonun bulunduğu yerden başlar.
-        .pl(px(6. + depth as f32 * INDENT + 18.))
+        // 22 = ok kutusu (16) + boşluk (6); ikonun bulunduğu yerden başlar.
+        .pl(px(6. + depth as f32 * INDENT + 22.))
         .pr_2()
         .py(px(4.))
         .text_xs()

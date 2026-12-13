@@ -918,7 +918,7 @@ impl NewConnectionDialog {
                             .bg(theme::bg_panel())
                             .child(
                                 svg()
-                                    .path(icon::DATABASE)
+                                    .path(icon::for_kind(&kind))
                                     .size(px(20.))
                                     .flex_shrink_0()
                                     .text_color(theme::icon_database()),
