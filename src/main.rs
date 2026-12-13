@@ -499,9 +499,22 @@ impl RootView {
 
     /// Sekmeyi kapatır; kaydedilmemiş değişiklik varsa önce sorar.
     fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let pending = match self.tabs.get(ix).map(|tab| &tab.kind) {
-            Some(TabKind::Table(view)) => view.read(cx).pending_count(cx),
-            _ => 0,
+        let (pending, detail) = match self.tabs.get(ix).map(|tab| &tab.kind) {
+            Some(TabKind::Table(view)) => {
+                let pending = view.read(cx).pending_count(cx);
+                (
+                    pending,
+                    format!(
+                        "Bu sekmede {pending} değişiklik kaydedilmedi. Kapatırsanız kaybolacak."
+                    ),
+                )
+            }
+            Some(TabKind::Query(view)) if view.read(cx).has_open_transaction() => (
+                1,
+                "Bu SQL sekmesinde açık bir işlem var. Kapatırsanız geri alınacak (rollback)."
+                    .to_string(),
+            ),
+            _ => (0, String::new()),
         };
         if pending == 0 {
             return self.close_tab(ix, cx);
@@ -512,9 +525,7 @@ impl RootView {
         let answer = window.prompt(
             PromptLevel::Warning,
             "Kaydedilmemiş değişiklikler var",
-            Some(&format!(
-                "Bu sekmede {pending} değişiklik kaydedilmedi. Kapatırsanız kaybolacak."
-            )),
+            Some(&detail),
             &["Kaydetmeden kapat", "Vazgeç"],
             cx,
         );

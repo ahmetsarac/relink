@@ -45,6 +45,39 @@ struct RunResult {
     outcome: Outcome,
 }
 
+/// Bir ifadenin türü: işlem komutları sürücünün kendi yollarıyla çalışır.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Begin,
+    Commit,
+    Rollback,
+    Sql,
+}
+
+fn classify(sql: &str) -> Step {
+    let words: Vec<String> = sql
+        .trim()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .map(|word| word.to_uppercase())
+        .collect();
+    match words
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["BEGIN"] | ["BEGIN", "TRANSACTION" | "WORK"] | ["START", "TRANSACTION"] => Step::Begin,
+        ["COMMIT"] | ["COMMIT", "TRANSACTION" | "WORK"] | ["END"] => Step::Commit,
+        ["ROLLBACK"] | ["ROLLBACK", "TRANSACTION" | "WORK"] => Step::Rollback,
+        _ => Step::Sql,
+    }
+}
+
+/// Elle işlem modunda her SQL sekmesinin kendi bağlantısı olur; havuzdaki anahtarı.
+static NEXT_OWN_KEY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1_000_000);
+
 #[derive(Clone)]
 enum Outcome {
     /// Henüz bir şey çalıştırılmadı.
@@ -54,6 +87,8 @@ enum Outcome {
     Cancelled(String),
     Rows(Entity<DataGrid>),
     Affected(usize),
+    /// "İşlem başladı" gibi bilgi.
+    Message(String),
     Failed(String),
 }
 
@@ -85,6 +120,23 @@ pub struct QueryTab {
     grid_subscriptions: Vec<Subscription>,
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
     value_viewer: Option<(Entity<ValueEditor>, Subscription)>,
+    // ---- İşlem (transaction) ----
+    /// Açıksa her ifade kendiliğinden onaylanır (ortak bağlantıda). Kapalıysa sekme kendi
+    /// bağlantısını kullanır ve değişiklikler "Commit" ile onaylanana kadar bekler.
+    auto_commit: bool,
+    /// Bu sekmenin kendi bağlantısının havuz anahtarı.
+    own_key: usize,
+    /// Açık bir işlem var mı ve içinde kaç ifade çalıştı.
+    tx_open: bool,
+    tx_count: usize,
+    pool: Pool,
+}
+
+impl Drop for QueryTab {
+    /// Kendi bağlantısını kapat: açık işlem varsa sunucu onu geri alır.
+    fn drop(&mut self) {
+        self.pool.forget(self.own_key);
+    }
 }
 
 impl QueryTab {
@@ -118,6 +170,11 @@ impl QueryTab {
             _subscription: subscription,
             grid_subscriptions: Vec::new(),
             value_viewer: None,
+            auto_commit: true,
+            own_key: NEXT_OWN_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            tx_open: false,
+            tx_count: 0,
+            pool: Pool::global(cx),
         }
         .with_catalog(cx)
     }
@@ -183,7 +240,48 @@ impl QueryTab {
         self.run_all(cx);
     }
 
+    /// Sorguların gideceği havuz anahtarı: otomatik commit'te ortak bağlantı, değilse sekmenin
+    /// kendi bağlantısı.
+    fn pool_key(&self) -> usize {
+        if self.auto_commit {
+            self.connection_id
+        } else {
+            self.own_key
+        }
+    }
+
+    pub fn has_open_transaction(&self) -> bool {
+        self.tx_open
+    }
+
+    fn set_auto_commit(&mut self, on: bool, cx: &mut Context<Self>) {
+        // Açık işlem varken değiştirilmez: önce Commit ya da Rollback.
+        if self.tx_open || matches!(self.outcome, Outcome::Running) {
+            return;
+        }
+        self.auto_commit = on;
+        if on {
+            self.pool.forget(self.own_key);
+        }
+        cx.notify();
+    }
+
+    /// Commit / Rollback düğmeleri.
+    fn finish_transaction(&mut self, commit: bool, cx: &mut Context<Self>) {
+        if !self.tx_open || matches!(self.outcome, Outcome::Running) {
+            return;
+        }
+        self.start(
+            vec![if commit { "COMMIT" } else { "ROLLBACK" }.to_string()],
+            cx,
+        );
+    }
+
     fn start(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
+        // BEGIN yazıldıysa elle işlem moduna geç (kendi bağlantısında).
+        if self.auto_commit && statements.iter().any(|sql| classify(sql) == Step::Begin) {
+            self.auto_commit = false;
+        }
         // Bir sorgu çalışırken ikincisi başlatılmaz: bağlantı zaten meşgul, yenisi yalnızca
         // sırada bekler. Önce durdurmak gerekir.
         if matches!(self.outcome, Outcome::Running) || statements.is_empty() {
@@ -208,21 +306,72 @@ impl QueryTab {
             }
         }));
         let config = self.config.clone();
-        let connection_id = self.connection_id;
         let pool = Pool::global(cx);
         self.outcome = Outcome::Running;
         self.run_task = Some(cx.spawn(async move |this, cx| {
             for sql in statements {
+                let step = classify(&sql);
+                // Her ifadeden önce güncel durum: hangi bağlantı, işlem açılmalı mı?
+                let Ok((key, manual, tx_open)) = this.update(cx, |this, _| {
+                    (this.pool_key(), !this.auto_commit, this.tx_open)
+                }) else {
+                    break;
+                };
                 let (pool, config, query) = (pool.clone(), config.clone(), sql.clone());
                 let (result, elapsed) = cx
                     .background_spawn(async move {
                         let started = Instant::now();
-                        let result = pool.run(connection_id, &config, |driver| {
-                            driver.execute(&query, ROW_LIMIT)
-                        });
+                        let message = |text: &str| Ok(QueryOutcome::Message(text.to_string()));
+                        let operation = |driver: &mut dyn crate::db::DbDriver| match step {
+                            Step::Begin if tx_open => message("İşlem zaten açık"),
+                            Step::Begin => driver.begin().and_then(|_| message("İşlem başladı")),
+                            Step::Commit if !tx_open => message("Açık işlem yok"),
+                            Step::Commit => driver
+                                .commit()
+                                .and_then(|_| message("İşlem onaylandı (commit)")),
+                            Step::Rollback if !tx_open => message("Açık işlem yok"),
+                            Step::Rollback => driver
+                                .rollback()
+                                .and_then(|_| message("İşlem geri alındı (rollback)")),
+                            Step::Sql => {
+                                if manual && !tx_open {
+                                    driver.begin()?;
+                                }
+                                driver.execute(&query, ROW_LIMIT)
+                            }
+                        };
+                        let result = if manual {
+                            pool.run_once(key, &config, operation)
+                        } else {
+                            pool.run(key, &config, operation)
+                        };
                         (result, started.elapsed())
                     })
                     .await;
+                this.update(cx, |this, _cx| {
+                    match step {
+                        Step::Commit | Step::Rollback => {
+                            this.tx_open = false;
+                            this.tx_count = 0;
+                        }
+                        Step::Begin => this.tx_open = true,
+                        Step::Sql if manual => {
+                            this.tx_open = true;
+                            if result.is_ok() {
+                                this.tx_count += 1;
+                            }
+                        }
+                        Step::Sql => {}
+                    }
+                    // Bağlantı koptuysa işlem de gitti.
+                    if let Err(error) = &result {
+                        if error.0.starts_with("Bağlantı koptu") {
+                            this.tx_open = false;
+                            this.tx_count = 0;
+                        }
+                    }
+                })
+                .ok();
                 let keep_going = this
                     .update(cx, |this, cx| {
                         this.finish_statement(sql, result, elapsed, cx)
@@ -280,7 +429,7 @@ impl QueryTab {
                             DataGridEvent::LoadMore { offset } => {
                                 this.more_task = Some(crate::data_grid::load_more_rows(
                                     grid,
-                                    this.connection_id,
+                                    this.pool_key(),
                                     this.config.clone(),
                                     grid_sql.clone(),
                                     *offset,
@@ -297,6 +446,7 @@ impl QueryTab {
                 self.load_catalog(cx);
                 Outcome::Affected(count)
             }
+            Ok(QueryOutcome::Message(text)) => Outcome::Message(text),
             Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
             Err(error) => Outcome::Failed(error.to_string()),
         };
@@ -316,6 +466,94 @@ impl QueryTab {
             }
             cx.notify();
         }
+    }
+
+    /// "Otomatik commit" anahtarı; kapalıyken işlem durumu ve Commit / Rollback.
+    fn render_transaction_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let auto = self.auto_commit;
+        let locked = self.tx_open;
+        let small_button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("auto-commit")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .when(!locked, |toggle| {
+                        toggle.cursor_pointer().on_click(
+                            cx.listener(move |this, _, _, cx| this.set_auto_commit(!auto, cx)),
+                        )
+                    })
+                    .when(locked, |toggle| {
+                        toggle.opacity(0.5).tooltip(crate::tooltip::text_tooltip(
+                            "Açık işlem var: önce Commit ya da Rollback",
+                        ))
+                    })
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if auto {
+                                theme::accent()
+                            } else {
+                                theme::line_strong()
+                            })
+                            .when(auto, |check| check.bg(theme::accent())),
+                    )
+                    .child("Otomatik commit"),
+            )
+            .when(!auto && !locked, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_faint())
+                        .child("ilk ifadede işlem açılır"),
+                )
+            })
+            .when(locked, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::accent())
+                        .child(format!("İşlem açık · {} ifade", self.tx_count)),
+                )
+                .child(
+                    small_button("commit", "Commit")
+                        .bg(theme::accent())
+                        .text_color(theme::text_on_accent())
+                        .hover(|style| style.bg(theme::accent_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_transaction(true, cx))),
+                )
+                .child(
+                    small_button("rollback", "Rollback")
+                        .border_1()
+                        .border_color(theme::danger())
+                        .text_color(theme::danger())
+                        .hover(|style| style.bg(theme::deleted_row()))
+                        .on_click(cx.listener(|this, _, _, cx| this.finish_transaction(false, cx))),
+                )
+            })
     }
 
     /// Birden çok sonuç varsa üstte sekmeler: "1 · 12 satır", "2 · hata"...
@@ -349,6 +587,7 @@ impl QueryTab {
                         }
                         Outcome::Failed(_) => ("hata".to_string(), theme::danger()),
                         Outcome::Cancelled(_) => ("durduruldu".to_string(), theme::text_muted()),
+                        Outcome::Message(text) => (text.clone(), theme::text_muted()),
                         _ => (String::new(), theme::text_muted()),
                     };
                     let active = ix == self.selected_result && !running;
@@ -781,6 +1020,7 @@ impl QueryTab {
                     )
                     .child(div().text_xs().text_color(theme::text_faint()).child("⌘."))
             })
+            .child(self.render_transaction_controls(cx))
             .children(
                 self.cancel_error
                     .clone()
@@ -824,6 +1064,7 @@ impl QueryTab {
                 message(format!("{count} satır etkilendi."), theme::text_muted())
             }
             Outcome::Failed(error) => message(error.clone(), theme::danger()),
+            Outcome::Message(text) => message(text.clone(), theme::text_muted()),
             Outcome::Cancelled(reason) => {
                 message(format!("Sorgu durduruldu. ({reason})"), theme::text_muted())
             }

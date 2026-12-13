@@ -189,6 +189,15 @@ impl DbDriver for TunneledDriver {
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError> {
         self.inner.execute(sql, max_rows)
     }
+    fn begin(&mut self) -> Result<(), DbError> {
+        self.inner.begin()
+    }
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.inner.commit()
+    }
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.inner.rollback()
+    }
     /// Tünel kapandıysa bağlantı da ölmüştür: havuz yeniden bağlanır (tünel de yeniden açılır).
     fn is_alive(&mut self) -> bool {
         self.tunnel.is_running() && self.inner.is_alive()

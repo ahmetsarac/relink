@@ -344,7 +344,7 @@ impl NewConnectionDialog {
                         QueryOutcome::Rows { result, .. } => {
                             result.rows.into_iter().next().unwrap_or_default()
                         }
-                        QueryOutcome::Affected(_) => Vec::new(),
+                        QueryOutcome::Affected(_) | QueryOutcome::Message(_) => Vec::new(),
                     };
                     // Postgres'in sürüm metni uzun: ilk iki sözcük ("PostgreSQL 16.4") yeter.
                     let version = row

@@ -21,6 +21,9 @@ use crate::connection::{ConnectionConfig, SslMode};
 pub struct PostgresDriver {
     client: Client,
     ssl_mode: SslMode,
+    /// Elle açılmış bir işlem var: sorgular kendi küçük işlemleriyle sarılmaz (sarılsaydı
+    /// sarmalayıcının COMMIT'i kullanıcının işlemini erkenden onaylardı).
+    in_transaction: bool,
 }
 
 /// macOS'un kendi TLS altyapısı (Security framework); OpenSSL gerekmez.
@@ -84,6 +87,7 @@ impl PostgresDriver {
         Ok(Self {
             client,
             ssl_mode: config.ssl_mode,
+            in_transaction: false,
         })
     }
 
@@ -453,13 +457,24 @@ impl DbDriver for PostgresDriver {
             .map(|column| column.name().to_string())
             .collect();
 
-        // "Portal": sunucudan satırları parça parça ister. Tüm sonucu çekmeden yalnızca
-        // `max_rows + 1` satır alırız; +1, "devamı var mı?" sorusunun cevabı.
-        let mut transaction = self.client.transaction()?;
-        let portal = transaction.bind(&statement, &[])?;
-        let fetched = transaction.query_portal(&portal, (max_rows + 1) as i32)?;
-        drop(portal);
-        transaction.commit()?;
+        let fetched = if self.in_transaction {
+            // Açık işlemde: satırları akış olarak oku, `max_rows + 1`'den sonrasını bırak.
+            use postgres::fallible_iterator::FallibleIterator;
+            let rows = self.client.query_raw(
+                &statement,
+                std::iter::empty::<&(dyn postgres::types::ToSql + Sync)>(),
+            )?;
+            rows.take(max_rows + 1).collect::<Vec<_>>()?
+        } else {
+            // "Portal": sunucudan satırları parça parça ister. Tüm sonucu çekmeden yalnızca
+            // `max_rows + 1` satır alırız; +1, "devamı var mı?" sorusunun cevabı.
+            let mut transaction = self.client.transaction()?;
+            let portal = transaction.bind(&statement, &[])?;
+            let fetched = transaction.query_portal(&portal, (max_rows + 1) as i32)?;
+            drop(portal);
+            transaction.commit()?;
+            fetched
+        };
 
         let truncated = fetched.len() > max_rows;
         let rows = fetched
@@ -480,6 +495,24 @@ impl DbDriver for PostgresDriver {
 
     fn is_alive(&mut self) -> bool {
         !self.client.is_closed()
+    }
+
+    fn begin(&mut self) -> Result<(), DbError> {
+        self.client.batch_execute("BEGIN")?;
+        self.in_transaction = true;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.in_transaction = false;
+        self.client.batch_execute("COMMIT")?;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.in_transaction = false;
+        self.client.batch_execute("ROLLBACK")?;
+        Ok(())
     }
 }
 

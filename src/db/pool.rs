@@ -75,6 +75,30 @@ impl Pool {
         result
     }
 
+    /// `run` gibi, ama bağlantı koparsa yeniden bağlanıp tekrar DENEMEZ. Elle açılmış bir
+    /// işlemde kullanılır: kopan bağlantıyla işlem de gitmiştir; ifadeyi yeni bağlantıda
+    /// çalıştırmak onu işlemin dışında (kalıcı olarak) çalıştırmak olurdu.
+    pub fn run_once<T>(
+        &self,
+        id: usize,
+        config: &ConnectionConfig,
+        operation: impl FnOnce(&mut dyn DbDriver) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let driver = self.driver(id, config)?;
+        let (result, alive) = {
+            let mut driver = lock(&driver);
+            let result = operation(driver.as_mut());
+            (result, driver.is_alive())
+        };
+        if result.is_err() && !alive {
+            self.forget(id);
+            return Err(DbError(
+                "Bağlantı koptu; açık işlem geri alındı (hiçbir şey kaydedilmedi).".into(),
+            ));
+        }
+        result
+    }
+
     /// `id` bağlantısında çalışan sorguyu durdurur. Bağlantı henüz açılmadıysa yapacak
     /// bir şey yoktur. Sorgu, kendi iş parçacığında bir "iptal edildi" hatasıyla biter.
     pub fn cancel(&self, id: usize) -> Result<(), DbError> {

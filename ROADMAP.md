@@ -83,6 +83,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   hata ya da durdurma script'i keser. Bölme, yorumların, metinlerin ve Postgres `$$`
   gövdelerinin içindeki `;`'leri dikkate almaz.
 - **İpuçları:** ağaçta kesilen uzun adların tamamı üzerine gelince görünür.
+- **İşlem kontrolü:** SQL sekmesinde "Otomatik commit" kapatılınca sekme kendi bağlantısını
+  kullanır; ilk ifadede işlem açılır, araç çubuğunda "İşlem açık · N ifade", Commit ve
+  Rollback. Editöre yazılan `BEGIN` / `COMMIT` / `ROLLBACK` da aynı yoldan gider. Açık
+  işlemli sekme kapatılırken sorulur; kapanınca işlem geri alınır. Bağlantı koparsa
+  ifade işlem dışında tekrar denenmez.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -106,7 +111,6 @@ Hepsi tamamlandı (yukarıda "Hazır olanlar").
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
   bir tablonun sütunlarını tek seferde `*` yerine yazmak.
 - [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
-- [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.
 - [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
 - [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
 - [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.

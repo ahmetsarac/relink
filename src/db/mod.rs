@@ -67,6 +67,8 @@ pub enum QueryOutcome {
     },
     /// INSERT / UPDATE / DELETE / CREATE gibi ifadeler: etkilenen satır sayısı.
     Affected(usize),
+    /// Satır ya da sayı değil, bilgi ("İşlem başladı").
+    Message(String),
 }
 
 /// Bir tablonun yapısı: ağaçta tablonun altında gösterilir.
@@ -247,6 +249,17 @@ pub trait DbDriver: Send {
     ) -> Result<usize, DbError>;
     /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
+
+    /// Elle işlem (otomatik commit kapalı): aç, onayla, geri al.
+    fn begin(&mut self) -> Result<(), DbError> {
+        self.execute("BEGIN", 0).map(|_| ())
+    }
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.execute("COMMIT", 0).map(|_| ())
+    }
+    fn rollback(&mut self) -> Result<(), DbError> {
+        self.execute("ROLLBACK", 0).map(|_| ())
+    }
 
     /// Bir sorgunun `offset`'ten sonraki en fazla `limit` satırı ("devamını yükle").
     /// Sorgu `LIMIT/OFFSET` ile yeniden çalıştırılır.
