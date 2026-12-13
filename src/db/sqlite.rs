@@ -3,7 +3,8 @@ use super::{
     QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
 };
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use std::sync::Arc;
 
 pub struct SqliteDriver {
     conn: Connection,
@@ -16,7 +17,21 @@ impl SqliteDriver {
     }
 }
 
+/// SQLite'ta sorgu aynı süreçte çalışır; `interrupt` onu bir sonraki adımında durdurur.
+struct SqliteCanceler(InterruptHandle);
+
+impl super::Canceler for SqliteCanceler {
+    fn cancel(&self) -> Result<(), DbError> {
+        self.0.interrupt();
+        Ok(())
+    }
+}
+
 impl DbDriver for SqliteDriver {
+    fn canceler(&self) -> Option<Arc<dyn super::Canceler>> {
+        Some(Arc::new(SqliteCanceler(self.conn.get_interrupt_handle())))
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // `main`: açılan dosya; ATTACH edilen veritabanları da burada görünür.
         // `temp` geçici nesneler içindir, ağaçta göstermiyoruz.

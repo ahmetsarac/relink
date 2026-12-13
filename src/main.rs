@@ -418,6 +418,7 @@ fn main() {
             data_grid::bind_keys(cx);
             code_editor::bind_keys(cx);
             value_editor::bind_keys(cx);
+            query_tab::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             cx.open_window(
                 WindowOptions {

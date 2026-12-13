@@ -9,16 +9,24 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gpui::{App, Global};
 
-use super::{DbDriver, DbError, connect};
+use super::{Canceler, DbDriver, DbError, connect};
 use crate::connection::ConnectionConfig;
 
 type SharedDriver = Arc<Mutex<Box<dyn DbDriver>>>;
+
+/// Havuzdaki bir bağlantı: sürücü ve onun iptal tutamacı. Tutamaç ayrı durur, çünkü
+/// sorgu çalışırken sürücünün kilidi tutuluyor.
+#[derive(Clone)]
+struct Entry {
+    driver: SharedDriver,
+    canceler: Option<Arc<dyn Canceler>>,
+}
 
 /// Uygulama genelinde tek bir tane bulunur (`cx.global::<Pool>()`). Klonlamak ucuzdur:
 /// klonlar aynı havuzu paylaşır, bu yüzden arka plan görevlerine rahatça taşınabilir.
 #[derive(Clone, Default)]
 pub struct Pool {
-    drivers: Arc<Mutex<HashMap<usize, SharedDriver>>>,
+    drivers: Arc<Mutex<HashMap<usize, Entry>>>,
 }
 
 impl Global for Pool {}
@@ -67,20 +75,40 @@ impl Pool {
         result
     }
 
+    /// `id` bağlantısında çalışan sorguyu durdurur. Bağlantı henüz açılmadıysa yapacak
+    /// bir şey yoktur. Sorgu, kendi iş parçacığında bir "iptal edildi" hatasıyla biter.
+    pub fn cancel(&self, id: usize) -> Result<(), DbError> {
+        let canceler = lock(&self.drivers)
+            .get(&id)
+            .and_then(|entry| entry.canceler.clone());
+        match canceler {
+            Some(canceler) => canceler.cancel(),
+            None => Ok(()),
+        }
+    }
+
     /// Bağlantıyı kapatır (ayarları değişti ya da silindi). Bir sonraki işlem yeniden açar.
     pub fn forget(&self, id: usize) {
         lock(&self.drivers).remove(&id);
     }
 
     fn driver(&self, id: usize, config: &ConnectionConfig) -> Result<SharedDriver, DbError> {
-        if let Some(driver) = lock(&self.drivers).get(&id) {
-            return Ok(driver.clone());
+        if let Some(entry) = lock(&self.drivers).get(&id) {
+            return Ok(entry.driver.clone());
         }
         // Bağlanmak zaman alabilir: bu sırada havuzu kilitli tutmayalım ki diğer
         // bağlantıların işleri beklemesin.
-        let driver: SharedDriver = Arc::new(Mutex::new(connect(config)?));
+        let driver = connect(config)?;
+        let entry = Entry {
+            canceler: driver.canceler(),
+            driver: Arc::new(Mutex::new(driver)),
+        };
         // Bu arada başka bir iş aynı bağlantıyı açmış olabilir; varsa onu kullan.
-        Ok(lock(&self.drivers).entry(id).or_insert(driver).clone())
+        Ok(lock(&self.drivers)
+            .entry(id)
+            .or_insert(entry)
+            .driver
+            .clone())
     }
 
     #[cfg(test)]

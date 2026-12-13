@@ -40,6 +40,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   sürükleyerek seçerken kenarı geçince metin o yöne kayar (fare dışarıda durdukça
   devam eder, uzaklaştıkça hızlanır). SQL editörü ve büyük düzenleyicide aynısı dikeyde
   ve yatayda.
+- **Sorgu iptali:** SQL sekmesinde çalışan sorgu "Durdur" düğmesi ya da ⌘. ile durur;
+  geçen süre canlı sayılır. Postgres'te iptal isteği (TLS dahil), MySQL'de ikinci bir
+  bağlantıdan `KILL QUERY`, SQLite'ta interrupt. Bağlantı açık kalır, hemen yeniden
+  kullanılabilir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -57,16 +61,15 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **Uzun süren sorguyu iptal etmek.**
-2. [ ] **Otomatik tamamlama:** anahtar sözcükler, tablo ve sütun adları.
-3. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
+1. [ ] **Otomatik tamamlama:** anahtar sözcükler, tablo ve sütun adları.
+2. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
    CSV / JSON / `INSERT` olarak kopyalamak veya dosyaya yazmak.
-4. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
-5. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-6. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-7. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-8. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
-9. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+3. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
+4. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
+5. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+6. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+7. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
+8. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Düzenlemede: tarih seçici, birden çok satırı birlikte silmek, sekme kapanırken
@@ -97,6 +100,8 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 
 ## Bilinen sorunlar
 
+- Tablo sekmesi yüklenirken henüz "Durdur" yok (yalnızca SQL sekmesinde var).
+- MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.
 - MySQL, `UPDATE` sonrasında "eşleşen" değil "gerçekten değişen" satır sayısını bildirir:
   değeri aynı kalan satırlar sayılmaz (örn. `SET name = name` → 0 satır).
 - MySQL'de satır sınırına ulaşan çok büyük bir sorguda, kalan satırlar sunucudan okunup

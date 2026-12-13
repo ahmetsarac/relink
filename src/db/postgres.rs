@@ -4,11 +4,12 @@
 //! Bilmediğimiz bir tip gelirse çökmek yerine `<tip_adı>` gösteririz.
 
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
 use postgres::config::SslMode as PgSslMode;
 use postgres::types::{FromSql, Type};
-use postgres::{Client, Config, NoTls, Row};
+use postgres::{CancelToken, Client, Config, NoTls, Row};
 use postgres_native_tls::MakeTlsConnector;
 
 use super::{
@@ -19,6 +20,37 @@ use crate::connection::{ConnectionConfig, SslMode};
 
 pub struct PostgresDriver {
     client: Client,
+    ssl_mode: SslMode,
+}
+
+/// macOS'un kendi TLS altyapısı (Security framework); OpenSSL gerekmez.
+/// `verify`: sertifika ve sunucu adı doğrulansın mı?
+fn tls_connector(verify: bool) -> Result<MakeTlsConnector, DbError> {
+    let connector = native_tls::TlsConnector::builder()
+        .danger_accept_invalid_certs(!verify)
+        .danger_accept_invalid_hostnames(!verify)
+        .build()
+        .map_err(|error| DbError(format!("TLS hazırlanamadı: {error}")))?;
+    Ok(MakeTlsConnector::new(connector))
+}
+
+/// Postgres'te iptal, sunucuya ayrı bir kısa bağlantıyla gönderilen "şu işlemi durdur"
+/// isteğidir. Asıl bağlantıyla aynı şifreleme ayarı kullanılır.
+struct PgCanceler {
+    token: CancelToken,
+    ssl_mode: SslMode,
+}
+
+impl super::Canceler for PgCanceler {
+    fn cancel(&self) -> Result<(), DbError> {
+        match self.ssl_mode {
+            SslMode::Disable => self.token.cancel_query(NoTls)?,
+            mode => self
+                .token
+                .cancel_query(tls_connector(mode == SslMode::VerifyFull)?)?,
+        }
+        Ok(())
+    }
 }
 
 impl PostgresDriver {
@@ -47,15 +79,12 @@ impl PostgresDriver {
         let client = if config.ssl_mode == SslMode::Disable {
             pg.connect(NoTls)?
         } else {
-            // macOS'un kendi TLS altyapısı (Security framework); OpenSSL gerekmez.
-            let connector = native_tls::TlsConnector::builder()
-                .danger_accept_invalid_certs(!verify)
-                .danger_accept_invalid_hostnames(!verify)
-                .build()
-                .map_err(|error| DbError(format!("TLS hazırlanamadı: {error}")))?;
-            pg.connect(MakeTlsConnector::new(connector))?
+            pg.connect(tls_connector(verify)?)?
         };
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            ssl_mode: config.ssl_mode,
+        })
     }
 
     /// Tek sütunlu (metin) sorgu sonucunu listeye çevirir. `$1` parametresi şema adıdır.
@@ -91,6 +120,13 @@ impl From<postgres::Error> for DbError {
 }
 
 impl DbDriver for PostgresDriver {
+    fn canceler(&self) -> Option<Arc<dyn super::Canceler>> {
+        Some(Arc::new(PgCanceler {
+            token: self.client.cancel_token(),
+            ssl_mode: self.ssl_mode,
+        }))
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // pg_namespace: tüm şemalar. `pg_` ile başlayanlar ve information_schema sistemin.
         // `public` en üstte, gerisi alfabetik.

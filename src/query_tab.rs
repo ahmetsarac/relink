@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, Subscription, Task, Window,
-    div, prelude::*, px, relative, svg,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Subscription,
+    Task, Window, actions, div, prelude::*, px, relative, svg,
 };
 
 use crate::assets::icon;
@@ -16,10 +16,21 @@ use crate::db::{QueryOutcome, ROW_LIMIT};
 use crate::theme;
 use crate::value_editor::ValueEditor;
 
+actions!(query_tab, [CancelQuery]);
+
+const CONTEXT: &str = "QueryTab";
+
+pub fn bind_keys(cx: &mut App) {
+    // ⌘. macOS'ta "durdur" kısayoludur (Terminal, Xcode...).
+    cx.bind_keys([KeyBinding::new("cmd-.", CancelQuery, Some(CONTEXT))]);
+}
+
 enum Outcome {
     /// Henüz bir şey çalıştırılmadı.
     Empty,
     Running,
+    /// Kullanıcı durdurdu; sunucunun mesajıyla.
+    Cancelled(String),
     Rows(Entity<DataGrid>),
     Affected(usize),
     Failed(String),
@@ -33,6 +44,14 @@ pub struct QueryTab {
     /// Son çalıştırmanın süresi.
     elapsed: Option<Duration>,
     run_task: Option<Task<()>>,
+    /// Çalışan sorgunun başladığı an (süre sayacı için) ve sayacı yenileyen görev.
+    started: Option<Instant>,
+    tick_task: Option<Task<()>>,
+    /// İptal istendi: sorgu hatayla dönünce "iptal edildi" olarak gösterilir.
+    cancel_requested: bool,
+    cancel_task: Option<Task<()>>,
+    /// İptal isteği gönderilemediyse sebebi.
+    cancel_error: Option<String>,
     _subscription: Subscription,
     grid_subscription: Option<Subscription>,
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
@@ -52,6 +71,11 @@ impl QueryTab {
             outcome: Outcome::Empty,
             elapsed: None,
             run_task: None,
+            started: None,
+            tick_task: None,
+            cancel_requested: false,
+            cancel_task: None,
+            cancel_error: None,
             _subscription: subscription,
             grid_subscription: None,
             value_viewer: None,
@@ -65,9 +89,28 @@ impl QueryTab {
 
     /// Seçimi ya da imleçteki ifadeyi arka planda çalıştırır.
     fn run(&mut self, cx: &mut Context<Self>) {
+        // Bir sorgu çalışırken ikincisi başlatılmaz: bağlantı zaten meşgul, yenisi yalnızca
+        // sırada bekler. Önce durdurmak gerekir.
+        if matches!(self.outcome, Outcome::Running) {
+            return;
+        }
         let Some(sql) = self.editor.read(cx).sql_to_run() else {
             return;
         };
+        self.cancel_requested = false;
+        self.cancel_error = None;
+        self.started = Some(Instant::now());
+        // Uzun sorgularda geçen süre canlı görünsün.
+        self.tick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
         let config = self.config.clone();
         let connection_id = self.connection_id;
         let pool = Pool::global(cx);
@@ -84,6 +127,9 @@ impl QueryTab {
                 .await;
             this.update(cx, |this, cx| {
                 this.elapsed = Some(elapsed);
+                this.started = None;
+                this.tick_task = None;
+                let cancelled = std::mem::take(&mut this.cancel_requested);
                 this.outcome = match result {
                     Ok(QueryOutcome::Rows { result, truncated }) => {
                         let grid = cx.new(|cx| DataGrid::new(result, truncated, cx));
@@ -96,6 +142,7 @@ impl QueryTab {
                         Outcome::Rows(grid)
                     }
                     Ok(QueryOutcome::Affected(count)) => Outcome::Affected(count),
+                    Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
                     Err(error) => Outcome::Failed(error.to_string()),
                 };
                 cx.notify();
@@ -103,6 +150,36 @@ impl QueryTab {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Çalışan sorguyu durdurur. İstek arka planda gider (MySQL'de ikinci bir bağlantı
+    /// açılır); sorgu, kendi görevinde "iptal edildi" hatasıyla biter.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.outcome, Outcome::Running) || self.cancel_requested {
+            return;
+        }
+        self.cancel_requested = true;
+        self.cancel_error = None;
+        let pool = Pool::global(cx);
+        let connection_id = self.connection_id;
+        self.cancel_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { pool.cancel(connection_id) })
+                .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| {
+                    this.cancel_requested = false;
+                    this.cancel_error = Some(format!("Durdurulamadı: {error}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel_action(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
+        self.cancel(cx);
     }
 
     /// Uzun ya da çok satırlı bir değeri büyük pencerede gösterir (salt okunur).
@@ -129,11 +206,19 @@ impl QueryTab {
 
     fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let running = matches!(self.outcome, Outcome::Running);
-        let timing = match (&self.outcome, self.elapsed) {
-            (Outcome::Running, _) => Some("Çalışıyor...".to_string()),
-            (_, Some(elapsed)) => Some(format!("{} ms", elapsed.as_millis())),
+        let timing = match (&self.outcome, self.elapsed, self.started) {
+            (Outcome::Running, _, Some(started)) if self.cancel_requested => Some(format!(
+                "Durduruluyor... {:.1} s",
+                started.elapsed().as_secs_f32()
+            )),
+            (Outcome::Running, _, Some(started)) => Some(format!(
+                "Çalışıyor... {:.1} s",
+                started.elapsed().as_secs_f32()
+            )),
+            (_, Some(elapsed), _) => Some(format!("{} ms", elapsed.as_millis())),
             _ => None,
         };
+        let cancelling = self.cancel_requested;
 
         div()
             .h(px(40.))
@@ -172,6 +257,33 @@ impl QueryTab {
                     .child("Çalıştır"),
             )
             .child(div().text_xs().text_color(theme::text_faint()).child("⌘↵"))
+            .when(running, |toolbar| {
+                toolbar
+                    .child(
+                        div()
+                            .id("cancel-query")
+                            .h(px(26.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::danger())
+                            .text_color(theme::danger())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::deleted_row()))
+                            .when(cancelling, |button| button.opacity(0.5))
+                            .on_click(cx.listener(|this, _event, _window, cx| this.cancel(cx)))
+                            .child("Durdur"),
+                    )
+                    .child(div().text_xs().text_color(theme::text_faint()).child("⌘."))
+            })
+            .children(
+                self.cancel_error
+                    .clone()
+                    .map(|error| div().text_xs().text_color(theme::danger()).child(error)),
+            )
             .child(div().flex_1())
             .children(timing.map(|timing| {
                 div()
@@ -210,6 +322,9 @@ impl QueryTab {
                 message(format!("{count} satır etkilendi."), theme::text_muted())
             }
             Outcome::Failed(error) => message(error.clone(), theme::danger()),
+            Outcome::Cancelled(reason) => {
+                message(format!("Sorgu durduruldu. ({reason})"), theme::text_muted())
+            }
             Outcome::Rows(grid) => div()
                 .flex_1()
                 .overflow_hidden()
@@ -228,6 +343,8 @@ impl Focusable for QueryTab {
 impl Render for QueryTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::cancel_action))
             .size_full()
             .relative()
             .flex()

@@ -4,11 +4,12 @@
 //! değerler ikili (binary) biçimde, tipleriyle gelir. MySQL bazı komutları hazırlamayı
 //! desteklemez; o zaman düz metin protokolüne düşeriz.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mysql::consts::{CapabilityFlags, ColumnType};
 use mysql::prelude::{Protocol, Queryable};
-use mysql::{Column, Conn, OptsBuilder, SslOpts, TxOpts};
+use mysql::{Column, Conn, Opts, OptsBuilder, SslOpts, TxOpts};
 
 use super::{
     ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
@@ -25,6 +26,23 @@ const SYSTEM_SCHEMAS: &str = "('mysql', 'information_schema', 'performance_schem
 
 pub struct MySqlDriver {
     conn: Conn,
+    /// Bağlanırken kullanılan ayarlar: iptal için ikinci bir bağlantı açılırken gerekir.
+    opts: Opts,
+}
+
+/// MySQL'de iptal: ikinci bir bağlantı açıp `KILL QUERY <bağlantı no>` göndermek. Bu,
+/// bağlantıyı değil yalnızca çalışan sorguyu durdurur.
+struct MySqlCanceler {
+    opts: Opts,
+    connection_id: u32,
+}
+
+impl super::Canceler for MySqlCanceler {
+    fn cancel(&self) -> Result<(), DbError> {
+        let mut conn = Conn::new(self.opts.clone())?;
+        conn.query_drop(format!("KILL QUERY {}", self.connection_id))?;
+        Ok(())
+    }
 }
 
 impl From<mysql::Error> for DbError {
@@ -59,16 +77,20 @@ impl MySqlDriver {
                 .with_danger_accept_invalid_certs(!verify)
                 .with_danger_skip_domain_validation(!verify)
         };
-        let conn = match config.ssl_mode {
-            SslMode::Disable => Conn::new(base)?,
-            SslMode::Require => Conn::new(base.ssl_opts(tls(false)))?,
-            SslMode::VerifyFull => Conn::new(base.ssl_opts(tls(true)))?,
-            SslMode::Prefer => match Conn::new(base.clone().ssl_opts(tls(false))) {
-                Ok(conn) => conn,
-                Err(_) => Conn::new(base)?,
-            },
+        let opts: Opts = match config.ssl_mode {
+            SslMode::Disable => base.into(),
+            SslMode::Require => base.ssl_opts(tls(false)).into(),
+            SslMode::VerifyFull => base.ssl_opts(tls(true)).into(),
+            SslMode::Prefer => {
+                let secure: Opts = base.clone().ssl_opts(tls(false)).into();
+                match Conn::new(secure.clone()) {
+                    Ok(conn) => return Ok(Self { conn, opts: secure }),
+                    Err(_) => base.into(),
+                }
+            }
         };
-        Ok(Self { conn })
+        let conn = Conn::new(opts.clone())?;
+        Ok(Self { conn, opts })
     }
 
     /// Tek sütunlu (metin) bir sorgunun sonucunu listeye çevirir; `?` yerine `params` gelir.
@@ -112,6 +134,13 @@ impl MySqlDriver {
 }
 
 impl DbDriver for MySqlDriver {
+    fn canceler(&self) -> Option<Arc<dyn super::Canceler>> {
+        Some(Arc::new(MySqlCanceler {
+            opts: self.opts.clone(),
+            connection_id: self.conn.connection_id(),
+        }))
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // MySQL'de "şema" = veritabanı. Bağlanılan veritabanı en üstte.
         self.names(

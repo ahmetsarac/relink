@@ -4,6 +4,7 @@ pub mod postgres;
 pub mod sqlite;
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use crate::connection::{ConnectionConfig, DbKind};
 
@@ -49,6 +50,12 @@ pub struct QueryResult {
 
 /// Bir sorgudan en fazla bu kadar satır okunur. Grid virtualize olduğu için büyük tutabiliyoruz.
 pub const ROW_LIMIT: usize = 10_000;
+
+/// Çalışan bir sorguyu başka bir iş parçacığından durdurur (bkz. `DbDriver::canceler`).
+/// Durdurulan sorgu, kendi iş parçacığında sunucunun "iptal edildi" hatasıyla biter.
+pub trait Canceler: Send + Sync {
+    fn cancel(&self) -> Result<(), DbError>;
+}
 
 /// Bir SQL ifadesini çalıştırmanın sonucu.
 pub enum QueryOutcome {
@@ -246,6 +253,13 @@ pub trait DbDriver: Send {
     /// bağlantı kopmuşsa yeniden bağlanıp işlemi bir kez daha dener.
     fn is_alive(&mut self) -> bool {
         true
+    }
+
+    /// Bu bağlantıda çalışan sorguyu durdurabilen bir tutamaç. Bağlantı açılınca bir kez
+    /// alınır ve havuzda sürücünün yanında saklanır: sorgu çalışırken sürücü kilitli
+    /// olduğundan iptal sürücüye dokunmadan çalışmalı.
+    fn canceler(&self) -> Option<Arc<dyn Canceler>> {
+        None
     }
 
     /// Bir adı (şema, tablo, sütun) SQL'e güvenle koymak için tırnaklar. Postgres ve SQLite
