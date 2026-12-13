@@ -61,6 +61,10 @@ pub struct QueryTab {
 }
 
 impl QueryTab {
+    pub fn config(&self) -> &ConnectionConfig {
+        &self.config
+    }
+
     pub fn new(connection_id: usize, config: ConnectionConfig, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(CodeEditor::new);
         let subscription = cx.subscribe(&editor, |this, _editor, event, cx| match event {
@@ -123,7 +127,7 @@ impl QueryTab {
     }
 
     /// Seçimi ya da imleçteki ifadeyi arka planda çalıştırır.
-    fn run(&mut self, cx: &mut Context<Self>) {
+    pub fn run(&mut self, cx: &mut Context<Self>) {
         // Bir sorgu çalışırken ikincisi başlatılmaz: bağlantı zaten meşgul, yenisi yalnızca
         // sırada bekler. Önce durdurmak gerekir.
         if matches!(self.outcome, Outcome::Running) {

@@ -507,6 +507,20 @@ impl Sidebar {
     }
 
     /// Yeni bir bağlantıyı listenin sonuna ekler ve diske kaydeder.
+    /// ⌘T için bağlantı: ağaçta seçili olanın bağlantısı, yoksa ilk bağlantı.
+    pub fn current_connection(&self) -> Option<(usize, ConnectionConfig)> {
+        let selected = self.selected.as_ref().map(|key| match key {
+            TreeKey::Connection(id)
+            | TreeKey::Schema(id, _)
+            | TreeKey::Folder(id, _, _)
+            | TreeKey::Item(id, _, _, _) => *id,
+        });
+        selected
+            .and_then(|id| self.nodes.iter().find(|node| node.id == id))
+            .or(self.nodes.first())
+            .map(|node| (node.id, node.config.clone()))
+    }
+
     pub fn add_connection(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
         let id = self.next_id;
         self.next_id += 1;

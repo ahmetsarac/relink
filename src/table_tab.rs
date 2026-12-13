@@ -58,6 +58,10 @@ pub struct TableTab {
 }
 
 impl TableTab {
+    pub fn config(&self) -> &ConnectionConfig {
+        &self.config
+    }
+
     pub fn new(
         connection_id: usize,
         config: ConnectionConfig,
@@ -103,6 +107,12 @@ impl TableTab {
         self.load(cx);
     }
 
+    /// ⌘F: WHERE kutusuna odaklan.
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.filter_input.focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_input
             .update(cx, |input, cx| input.set_text("", cx));
@@ -132,7 +142,7 @@ impl TableTab {
         }
     }
 
-    fn pending_count(&self, cx: &gpui::App) -> usize {
+    pub fn pending_count(&self, cx: &gpui::App) -> usize {
         self.grid()
             .map(|grid| grid.read(cx).change_count())
             .unwrap_or(0)
@@ -140,7 +150,7 @@ impl TableTab {
 
     /// Sorguyu (filtre ve sıralamayla) arka planda çalıştırır. Kaydedilmemiş değişiklik
     /// varsa çalıştırmaz: yeniden yükleme onları kaybettirirdi.
-    fn load(&mut self, cx: &mut Context<Self>) {
+    pub fn load(&mut self, cx: &mut Context<Self>) {
         if self.pending_count(cx) > 0 {
             self.notice = Some((
                 "Önce değişiklikleri kaydedin ya da vazgeçin.".to_string(),

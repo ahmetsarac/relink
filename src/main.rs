@@ -21,14 +21,101 @@ use sidebar::Sidebar;
 
 use app_info::{APP_ID, APP_NAME, APP_VERSION};
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, size, svg,
+    AnyElement, App, Bounds, Context, Entity, Focusable, FontWeight, KeyBinding, Menu, MenuItem,
+    PromptLevel, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::*, px, size, svg,
 };
 use gpui_platform::application;
 
 use crate::{
     connection::ConnectionConfig, query_tab::QueryTab, sidebar::SidebarEvent, table_tab::TableTab,
 };
+
+actions!(
+    relink,
+    [
+        Quit,
+        Hide,
+        HideOthers,
+        Minimize,
+        NewConnection,
+        NewQuery,
+        CloseTab,
+        NextTab,
+        PreviousTab,
+        Refresh,
+        ToggleSidebar,
+        FocusFilter,
+        GoToTab1,
+        GoToTab2,
+        GoToTab3,
+        GoToTab4,
+        GoToTab5,
+        GoToTab6,
+        GoToTab7,
+        GoToTab8,
+        GoToTab9,
+    ]
+);
+
+/// Uygulama genelindeki kısayollar ve macOS menü çubuğu. Menüdeki bir öğe, aynı eylemin
+/// kısayolunu yanında kendiliğinden gösterir.
+fn install_menus_and_keys(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new("cmd-t", NewQuery, None),
+        KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("cmd-shift-[", PreviousTab, None),
+        KeyBinding::new("cmd-r", Refresh, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-f", FocusFilter, None),
+        KeyBinding::new("cmd-1", GoToTab1, None),
+        KeyBinding::new("cmd-2", GoToTab2, None),
+        KeyBinding::new("cmd-3", GoToTab3, None),
+        KeyBinding::new("cmd-4", GoToTab4, None),
+        KeyBinding::new("cmd-5", GoToTab5, None),
+        KeyBinding::new("cmd-6", GoToTab6, None),
+        KeyBinding::new("cmd-7", GoToTab7, None),
+        KeyBinding::new("cmd-8", GoToTab8, None),
+        KeyBinding::new("cmd-9", GoToTab9, None),
+    ]);
+    cx.set_menus([
+        Menu::new(APP_NAME).items([
+            MenuItem::action(format!("{APP_NAME}'i gizle"), Hide),
+            MenuItem::action("Diğerlerini gizle", HideOthers),
+            MenuItem::separator(),
+            MenuItem::action(format!("{APP_NAME}'ten çık"), Quit),
+        ]),
+        Menu::new("Dosya").items([
+            MenuItem::action("Yeni bağlantı…", NewConnection),
+            MenuItem::action("Yeni SQL editörü", NewQuery),
+            MenuItem::separator(),
+            MenuItem::action("Sekmeyi kapat", CloseTab),
+        ]),
+        Menu::new("Görünüm").items([
+            MenuItem::action("Yenile / çalıştır", Refresh),
+            MenuItem::action("Filtreye git", FocusFilter),
+            MenuItem::separator(),
+            MenuItem::action("Kenar çubuğunu göster/gizle", ToggleSidebar),
+        ]),
+        Menu::new("Pencere").items([
+            MenuItem::action("Küçült", Minimize),
+            MenuItem::separator(),
+            MenuItem::action("Sonraki sekme", NextTab),
+            MenuItem::action("Önceki sekme", PreviousTab),
+        ]),
+    ]);
+}
 
 /// Sekmenin içeriği: bir tablonun verisi ya da bir SQL editörü.
 enum TabKind {
@@ -58,6 +145,10 @@ struct RootView {
     next_query_number: usize,
     dialog: Option<Entity<NewConnectionDialog>>,
     dialog_subscription: Option<Subscription>,
+    sidebar_visible: bool,
+    /// Kökün odağı: hiçbir şey odakta değilken menü ve kısayol eylemleri buraya gelsin.
+    /// (gpui, eylemi dinleyen biri odak yolunda değilse menü öğesini devre dışı gösterir.)
+    focus_handle: gpui::FocusHandle,
 }
 
 impl RootView {
@@ -99,6 +190,73 @@ impl RootView {
             next_query_number: 1,
             dialog: None,
             dialog_subscription: None,
+            sidebar_visible: true,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    // ---- Menü ve kısayol eylemleri ----
+
+    fn new_connection(&mut self, _: &NewConnection, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_dialog(None, cx);
+    }
+
+    /// ⌘T: görünen sekmenin bağlantısında, yoksa ağaçta seçili (ya da ilk) bağlantıda.
+    fn new_query(&mut self, _: &NewQuery, window: &mut Window, cx: &mut Context<Self>) {
+        let from_tab = self.active_tab.and_then(|ix| self.tabs.get(ix)).map(|tab| {
+            let config = match &tab.kind {
+                TabKind::Table(view) => view.read(cx).config().clone(),
+                TabKind::Query(view) => view.read(cx).config().clone(),
+            };
+            (tab.connection_id, config)
+        });
+        if let Some((id, config)) = from_tab.or_else(|| self.sidebar.read(cx).current_connection())
+        {
+            self.open_query(id, config, window, cx);
+        }
+    }
+
+    fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.active_tab {
+            self.request_close_tab(ix, window, cx);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_tab {
+            let len = self.tabs.len() as isize;
+            self.active_tab = Some((active as isize + delta).rem_euclid(len) as usize);
+            cx.notify();
+        }
+    }
+
+    fn go_to_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.tabs.len() {
+            self.active_tab = Some(ix);
+            cx.notify();
+        }
+    }
+
+    /// ⌘R: tablo sekmesinde veriyi yeniden yükle, SQL sekmesinde çalıştır.
+    fn refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .active_tab
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|tab| &tab.kind)
+        {
+            Some(TabKind::Table(view)) => view.update(cx, |view, cx| view.load(cx)),
+            Some(TabKind::Query(view)) => view.update(cx, |view, cx| view.run(cx)),
+            None => {}
+        }
+    }
+
+    fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabKind::Table(view)) = self
+            .active_tab
+            .and_then(|ix| self.tabs.get(ix))
+            .map(|t| &t.kind)
+        {
+            view.update(cx, |view, cx| view.focus_filter(window, cx));
         }
     }
 
@@ -199,6 +357,41 @@ impl RootView {
         cx.notify();
     }
 
+    /// Sekmeyi kapatır; kaydedilmemiş değişiklik varsa önce sorar.
+    fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = match self.tabs.get(ix).map(|tab| &tab.kind) {
+            Some(TabKind::Table(view)) => view.read(cx).pending_count(cx),
+            _ => 0,
+        };
+        if pending == 0 {
+            return self.close_tab(ix, cx);
+        }
+        let Some(tab_id) = self.tabs.get(ix).map(|tab| tab.id) else {
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Kaydedilmemiş değişiklikler var",
+            Some(&format!(
+                "Bu sekmede {pending} değişiklik kaydedilmedi. Kapatırsanız kaybolacak."
+            )),
+            &["Kaydetmeden kapat", "Vazgeç"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| {
+                    // Bu arada sekmelerin sırası değişmiş olabilir: kimlikle bul.
+                    if let Some(ix) = this.tabs.iter().position(|tab| tab.id == tab_id) {
+                        this.close_tab(ix, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -294,9 +487,9 @@ impl RootView {
                             .text_color(theme::text_faint())
                             .hover(|style| style.bg(theme::line()).text_color(theme::text()))
                             .child("×")
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                            .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
-                                this.close_tab(ix, cx);
+                                this.request_close_tab(ix, window, cx);
                             })),
                     )
             }))
@@ -347,8 +540,39 @@ impl RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Odak boşta kaldıysa (açılışta, odaktaki sekme kapanınca) köke al.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
         div()
+            .key_context("Root")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::new_connection))
+            .on_action(cx.listener(Self::new_query))
+            .on_action(cx.listener(Self::close_active_tab))
+            .on_action(cx.listener(Self::refresh))
+            .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(|this, _: &NextTab, _, cx| this.cycle_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, _, cx| this.cycle_tab(-1, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(cx.listener(|this, _: &GoToTab1, _, cx| this.go_to_tab(0, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab2, _, cx| this.go_to_tab(1, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab3, _, cx| this.go_to_tab(2, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab4, _, cx| this.go_to_tab(3, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab5, _, cx| this.go_to_tab(4, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab6, _, cx| this.go_to_tab(5, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab7, _, cx| this.go_to_tab(6, cx)))
+            .on_action(cx.listener(|this, _: &GoToTab8, _, cx| this.go_to_tab(7, cx)))
+            // ⌘9 her zaman son sekme (tarayıcılardaki gibi).
+            .on_action(cx.listener(|this, _: &GoToTab9, _, cx| {
+                let last = this.tabs.len().saturating_sub(1);
+                this.go_to_tab(last, cx)
+            }))
             .size_full()
             .relative()
             .flex()
@@ -364,7 +588,7 @@ impl Render for RootView {
                     // Bir kaydırma kabının üstündeki her flex_1 ata `overflow_hidden` olmalı;
                     // yoksa içerik kendi boyutu kadar büyür ve hiçbir şey kaymaz.
                     .overflow_hidden()
-                    .child(self.sidebar.clone())
+                    .when(self.sidebar_visible, |row| row.child(self.sidebar.clone()))
                     .child(
                         div()
                             .flex_1()
@@ -421,6 +645,7 @@ fn main() {
             code_editor::bind_keys(cx);
             value_editor::bind_keys(cx);
             query_tab::bind_keys(cx);
+            install_menus_and_keys(cx);
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             cx.open_window(
                 WindowOptions {

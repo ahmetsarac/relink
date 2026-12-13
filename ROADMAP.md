@@ -53,6 +53,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   satır numarasıyla tüm satır, ⌘A. ⌘C seçimi TSV olarak (tablolama programlarına
   yapıştırılır), ⇧⌘C başlıklarla kopyalar. Sağ tık menüsü: CSV / JSON / Markdown / SQL
   INSERT olarak kopyala, tüm sonucu CSV / JSON / SQL dosyasına kaydet, NULL yap, sil.
+- **Menü çubuğu ve kısayollar:** Dosya / Görünüm / Pencere menüleri. ⌘N yeni bağlantı,
+  ⌘T yeni SQL editörü (görünen sekmenin ya da ağaçta seçili bağlantının), ⌘W sekmeyi
+  kapat, ⌘1…⌘9 sekmeye git, ⌃⇥ / ⌃⇧⇥ ya da ⇧⌘] / ⇧⌘[ sonraki/önceki sekme, ⌘R yenile
+  (SQL sekmesinde çalıştır), ⌘F filtreye git, ⌘B kenar çubuğu, ⌘M küçült, ⌘Q çık.
+  Kaydedilmemiş değişikliği olan sekme kapatılırken sorar.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -70,19 +75,17 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
-2. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-3. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-4. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-5. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
+1. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
+2. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+3. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+4. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
    planda gelir; çizim zaten virtualize, sınır bellek ve ağ için).
-6. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+5. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
   bir tablonun sütunlarını tek seferde `*` yerine yazmak.
-- [ ] Düzenlemede: tarih seçici, birden çok satırı birlikte silmek, sekme kapanırken
-  kaydedilmemiş değişiklik uyarısı; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
+- [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.
 - [ ] Editörde birden çok ifadeyi tek seferde çalıştırmak (script modu), birden çok sonuç.
 - [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
