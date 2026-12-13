@@ -123,6 +123,10 @@ fn install_menus_and_keys(cx: &mut App) {
     ]);
 }
 
+/// Kenar çubuğu ayırıcısı sürükleniyor (gpui sürükleme etiketi).
+#[derive(Clone)]
+struct SidebarDrag;
+
 /// Sekmenin içeriği: bir tablonun verisi ya da bir SQL editörü.
 enum TabKind {
     Table(Entity<TableTab>),
@@ -754,12 +758,37 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Sürükleme bittiyse vurgu da kalksın.
+        if !cx.has_active_drag() {
+            self.resizing_sidebar = false;
+        }
         // Odak boşta kaldıysa (açılışta, odaktaki sekme kapanınca) köke al.
         if window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
         div()
             .key_context("Root")
+            // Bir ayırıcı bırakıldı: vurguyu kaldırmak için yeniden çiz. (gpui sürüklemeyi
+            // bitirir ama görünümleri kendiliğinden yeniden çizmez; eski vurgu kalırdı.)
+            .on_drop(cx.listener(|this, _: &SidebarDrag, _, cx| {
+                this.resizing_sidebar = false;
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|this, _: &query_tab::EditorSplitDrag, _, cx| {
+                for tab in &this.tabs {
+                    if let TabKind::Query(view) = &tab.kind {
+                        view.update(cx, |view, cx| view.end_resize(cx));
+                    }
+                }
+            }))
+            // Kenar çubuğu ayırıcısı sürüklenirken (fare nerede olursa olsun).
+            .on_drag_move::<SidebarDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<SidebarDrag>, _, cx| {
+                    this.resizing_sidebar = true;
+                    this.sidebar_width = f32::from(event.event.position.x).clamp(180., 640.);
+                    cx.notify();
+                },
+            ))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::new_connection))
             .on_action(cx.listener(Self::new_query))
@@ -802,7 +831,6 @@ impl Render for RootView {
                     // yoksa içerik kendi boyutu kadar büyür ve hiçbir şey kaymaz.
                     .overflow_hidden()
                     .when(self.sidebar_visible, |row| {
-                        let entity = cx.entity();
                         row.child(
                             div()
                                 .w(px(self.sidebar_width))
@@ -813,13 +841,8 @@ impl Render for RootView {
                         .child(splitter::handle(
                             "sidebar-splitter",
                             splitter::Axis::Vertical,
-                            self.resizing_sidebar,
-                            move |_, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.resizing_sidebar = true;
-                                    cx.notify();
-                                })
-                            },
+                            self.resizing_sidebar && cx.has_active_drag(),
+                            SidebarDrag,
                         ))
                     })
                     .child(
@@ -852,28 +875,6 @@ impl Render for RootView {
                         bar.child(format!("{} sekme açık", self.tabs.len()))
                     }),
             )
-            // Hep kurulu: sürükleme başladığı an (bir sonraki çizimi beklemeden) hareketleri alır.
-            .child({
-                let (on_move, on_end) = (cx.entity(), cx.entity());
-                splitter::drag_listener(
-                    move |position, _, cx| {
-                        on_move.update(cx, |this, cx| {
-                            if this.resizing_sidebar {
-                                this.sidebar_width = f32::from(position.x).clamp(180., 640.);
-                                cx.notify();
-                            }
-                        })
-                    },
-                    move |_, cx| {
-                        on_end.update(cx, |this, cx| {
-                            if this.resizing_sidebar {
-                                this.resizing_sidebar = false;
-                                cx.notify();
-                            }
-                        })
-                    },
-                )
-            })
             .when_some(self.dialog.clone(), |root, dialog| {
                 root.child(
                     div()

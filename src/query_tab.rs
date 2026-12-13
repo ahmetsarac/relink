@@ -74,6 +74,10 @@ fn classify(sql: &str) -> Step {
     }
 }
 
+/// Editör / sonuç ayırıcısı sürükleniyor (gpui sürükleme etiketi).
+#[derive(Clone)]
+pub struct EditorSplitDrag;
+
 /// Elle işlem modunda her SQL sekmesinin kendi bağlantısı olur; havuzdaki anahtarı.
 static NEXT_OWN_KEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1_000_000);
@@ -254,6 +258,14 @@ impl QueryTab {
             self.connection_id
         } else {
             self.own_key
+        }
+    }
+
+    /// Ayırıcı bırakıldı (kök görünüm haber verir; bırakma bu sekmenin dışında olabilir).
+    pub fn end_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing {
+            self.resizing = false;
+            cx.notify();
         }
     }
 
@@ -1114,33 +1126,24 @@ impl Focusable for QueryTab {
 
 impl Render for QueryTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Hep kurulu: sürükleme başladığı an hareketleri alır.
-        let resize_listener = {
-            let (on_move, on_end) = (cx.entity(), cx.entity());
-            let bounds = self.body_bounds.clone();
-            crate::splitter::drag_listener(
-                move |position, _, cx| {
-                    let area = bounds.get();
-                    on_move.update(cx, |this, cx| {
-                        if this.resizing && area.size.height > px(0.) {
-                            let share = (position.y - area.top()) / area.size.height;
-                            this.editor_share = share.clamp(0.12, 0.88);
-                            cx.notify();
-                        }
-                    });
-                },
-                move |_, cx| {
-                    on_end.update(cx, |this, cx| {
-                        if this.resizing {
-                            this.resizing = false;
-                            cx.notify();
-                        }
-                    })
-                },
-            )
-        };
+        // Sürükleme bittiyse vurgu da kalksın.
+        if !cx.has_active_drag() {
+            self.resizing = false;
+        }
+        let bounds = self.body_bounds.clone();
         div()
             .key_context(CONTEXT)
+            .on_drag_move::<EditorSplitDrag>(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<EditorSplitDrag>, _, cx| {
+                    let area = bounds.get();
+                    if area.size.height > px(0.) {
+                        let share = (event.event.position.y - area.top()) / area.size.height;
+                        this.resizing = true;
+                        this.editor_share = share.clamp(0.12, 0.88);
+                        cx.notify();
+                    }
+                },
+            ))
             .on_action(cx.listener(Self::cancel_action))
             .on_action(cx.listener(Self::toggle_history_action))
             .on_action(cx.listener(Self::run_all_action))
@@ -1166,20 +1169,12 @@ impl Render for QueryTab {
                             .overflow_hidden()
                             .child(self.editor.clone()),
                     )
-                    .child({
-                        let entity = cx.entity();
-                        crate::splitter::handle(
-                            "editor-splitter",
-                            crate::splitter::Axis::Horizontal,
-                            self.resizing,
-                            move |_, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.resizing = true;
-                                    cx.notify();
-                                })
-                            },
-                        )
-                    })
+                    .child(crate::splitter::handle(
+                        "editor-splitter",
+                        crate::splitter::Axis::Horizontal,
+                        self.resizing && cx.has_active_drag(),
+                        EditorSplitDrag,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1190,7 +1185,6 @@ impl Render for QueryTab {
                             .child(self.render_outcome()),
                     ),
             )
-            .child(resize_listener)
             .children(self.render_history(cx))
             .when_some(self.value_viewer.as_ref(), |root, (viewer, _)| {
                 root.child(

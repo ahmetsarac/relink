@@ -5,8 +5,8 @@
 //! pencere düzeyinde dinlenir (gpui'nin `on_mouse_move`'u yalnızca üstündeyken çalışır).
 
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Styled, Window, canvas, div, px,
+    AnyElement, AppContext, Bounds, CursorStyle, InteractiveElement, IntoElement, ParentElement,
+    Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
 use crate::theme;
@@ -19,17 +19,33 @@ pub enum Axis {
     Horizontal,
 }
 
-/// Ayırıcı çizgi. `on_start`: tutulunca çağrılır (sürükleme başladı).
-pub fn handle(
+/// Sürüklenirken imlecin yanında gösterilecek bir şey yok: boş görünüm.
+struct NoPreview;
+
+impl gpui::Render for NoPreview {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Ayırıcı çizgi. Sürüklemeyi gpui'nin kendi sürükleme sistemi yürütür: `value` sürüklenen
+/// şeyin etiketidir; sahibi `on_drag_move::<T>` ile hareketleri alır. Fare bırakılınca
+/// gpui sürüklemeyi kendisi bitirir (bırakma olayı bir yerde tüketilse bile).
+/// `dragging`: şu an bu ayırıcı sürükleniyor mu (vurgu için).
+pub fn handle<T: Clone + 'static>(
     id: &'static str,
     axis: Axis,
     dragging: bool,
-    on_start: impl Fn(&mut Window, &mut App) + 'static,
+    value: T,
 ) -> impl IntoElement {
-    let base = div().id(id).flex_shrink_0().relative();
+    let cursor = match axis {
+        Axis::Vertical => CursorStyle::ResizeLeftRight,
+        Axis::Horizontal => CursorStyle::ResizeUpDown,
+    };
+    let base = div().flex_shrink_0().relative();
     let base = match axis {
-        Axis::Vertical => base.w(px(1.)).h_full().cursor(CursorStyle::ResizeLeftRight),
-        Axis::Horizontal => base.h(px(1.)).w_full().cursor(CursorStyle::ResizeUpDown),
+        Axis::Vertical => base.w(px(1.)).h_full(),
+        Axis::Horizontal => base.h(px(1.)).w_full(),
     };
     base.bg(if dragging {
         theme::accent()
@@ -38,49 +54,16 @@ pub fn handle(
     })
     // Tutması kolay olsun: görünen çizgi 1 px, tutulan alan 7 px.
     .child({
-        let grip = div().absolute().cursor(match axis {
-            Axis::Vertical => CursorStyle::ResizeLeftRight,
-            Axis::Horizontal => CursorStyle::ResizeUpDown,
-        });
+        let grip = div().id(id).absolute().cursor(cursor);
         let grip = match axis {
             Axis::Vertical => grip.top_0().bottom_0().left(px(-3.)).w(px(7.)),
             Axis::Horizontal => grip.left_0().right_0().top(px(-3.)).h(px(7.)),
         };
-        grip.hover(|style| style.bg(theme::accent()).opacity(0.5))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_start(window, cx);
-            })
+        // Hover rengi yok: çizgi sürüklenirken imleçle birlikte kaydığı için gpui hover
+        // durumunu bırakınca güncellemiyor ve vurgu takılı kalıyordu. Üstüne gelince imleç
+        // değişir; sürüklerken çizgi vurgulanır (`dragging`).
+        grip.on_drag(value, |_, _, _, cx| cx.new(|_| NoPreview))
     })
-}
-
-/// Sürükleme sürerken pencere düzeyinde fare hareketi/bırakma dinleyicisi. Sürükleme yokken
-/// çağırmayın (`None` döndürün). `on_move`: farenin pencere içindeki konumu.
-pub fn drag_listener(
-    on_move: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
-    on_end: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let on_move = std::rc::Rc::new(on_move);
-    let on_end = std::rc::Rc::new(on_end);
-    canvas(
-        |_, _, _| (),
-        move |_, _, window, _| {
-            let on_move = on_move.clone();
-            let ended = on_end.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    on_move(event.position, window, cx);
-                } else {
-                    // Bırakma olayı kaçtıysa (dinleyici kurulmadan bırakıldıysa) burada bitir.
-                    ended(window, cx);
-                }
-            });
-            let on_end = on_end.clone();
-            window.on_mouse_event(move |_: &MouseUpEvent, _, window, cx| on_end(window, cx));
-        },
-    )
-    .size_0()
-    .into_any_element()
 }
 
 /// Bir kabın ekrandaki yerini her çizimde `cell`'e yazan görünmez eleman (oran hesabı için).
