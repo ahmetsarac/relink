@@ -78,6 +78,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   editörde; "Kopyala" ve "Yenile". SQLite ve MySQL'de veritabanının kendi tanımı, Postgres'te
   katalogdan kurulur (sütunlar, varsayılan/identity/üretilmiş sütunlar, kısıtlar, ayrı
   index'ler, yorumlar); görünümler için `CREATE VIEW`.
+- **Script modu:** "Tümünü çalıştır" (⇧⌘↵) editördeki ya da seçili tüm ifadeleri sırayla
+  çalıştırır; her ifadenin sonucu ayrı bir sonuç sekmesinde (üzerine gelince SQL'i görünür),
+  hata ya da durdurma script'i keser. Bölme, yorumların, metinlerin ve Postgres `$$`
+  gövdelerinin içindeki `;`'leri dikkate almaz.
+- **İpuçları:** ağaçta kesilen uzun adların tamamı üzerine gelince görünür.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -102,10 +107,8 @@ Hepsi tamamlandı (yukarıda "Hazır olanlar").
   bir tablonun sütunlarını tek seferde `*` yerine yazmak.
 - [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.
-- [ ] Editörde birden çok ifadeyi tek seferde çalıştırmak (script modu), birden çok sonuç.
 - [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
 - [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
-- [ ] Sidebar'da kesilen adlar için ipucu (tooltip).
 - [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.
 - [ ] Editörde çok satırlı `/* */` vurgusu; uzun satırlarda yatay kaydırma çubuğu.
 - [ ] Dialog'da Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş.

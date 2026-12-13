@@ -14,6 +14,7 @@ mod storage;
 mod table_tab;
 mod text_input;
 mod theme;
+mod tooltip;
 mod value_editor;
 
 use new_connection_dialog::{DialogEvent, NewConnectionDialog};

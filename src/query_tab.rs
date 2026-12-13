@@ -19,7 +19,7 @@ use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::value_editor::ValueEditor;
 
-actions!(query_tab, [CancelQuery, ToggleHistory]);
+actions!(query_tab, [CancelQuery, ToggleHistory, RunAll]);
 
 const CONTEXT: &str = "QueryTab";
 
@@ -28,6 +28,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-.", CancelQuery, Some(CONTEXT)),
         KeyBinding::new("cmd-y", ToggleHistory, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-enter", RunAll, Some(CONTEXT)),
     ]);
 }
 
@@ -38,6 +39,13 @@ struct HistoryPanel {
     _subscription: Subscription,
 }
 
+/// Bir ifadenin sonucu. "Tümünü çalıştır"da her ifade için bir tane.
+struct RunResult {
+    sql: String,
+    outcome: Outcome,
+}
+
+#[derive(Clone)]
 enum Outcome {
     /// Henüz bir şey çalıştırılmadı.
     Empty,
@@ -66,14 +74,15 @@ pub struct QueryTab {
     /// İptal isteği gönderilemediyse sebebi.
     cancel_error: Option<String>,
     catalog_task: Option<Task<()>>,
-    /// Son çalıştırılan sorgu ("devamını yükle" için) ve o yükleme.
-    last_sql: Option<String>,
+    /// Son çalıştırmanın sonuçları (script'te ifade başına bir tane) ve görünen.
+    results: Vec<RunResult>,
+    selected_result: usize,
     more_task: Option<Task<()>>,
     /// Açık geçmiş paneli.
     history: Option<HistoryPanel>,
     history_task: Option<Task<()>>,
     _subscription: Subscription,
-    grid_subscription: Option<Subscription>,
+    grid_subscriptions: Vec<Subscription>,
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
     value_viewer: Option<(Entity<ValueEditor>, Subscription)>,
 }
@@ -101,12 +110,13 @@ impl QueryTab {
             cancel_task: None,
             cancel_error: None,
             catalog_task: None,
-            last_sql: None,
+            results: Vec::new(),
+            selected_result: 0,
             more_task: None,
             history: None,
             history_task: None,
             _subscription: subscription,
-            grid_subscription: None,
+            grid_subscriptions: Vec::new(),
             value_viewer: None,
         }
         .with_catalog(cx)
@@ -150,18 +160,42 @@ impl QueryTab {
 
     /// Seçimi ya da imleçteki ifadeyi arka planda çalıştırır.
     pub fn run(&mut self, cx: &mut Context<Self>) {
+        if let Some(sql) = self.editor.read(cx).sql_to_run() {
+            self.start(vec![sql], cx);
+        }
+    }
+
+    /// ⇧⌘↵: editördeki (ya da seçili) tüm ifadeleri sırayla çalıştırır. Bir ifade hata
+    /// verirse durur; her ifadenin sonucu ayrı bir sonuç sekmesinde görünür.
+    pub fn run_all(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let text = editor
+            .selected_text()
+            .unwrap_or_else(|| editor.text().to_string());
+        let statements: Vec<String> = crate::code_editor::split_statements(&text)
+            .into_iter()
+            .map(|range| text[range].trim().to_string())
+            .collect();
+        self.start(statements, cx);
+    }
+
+    fn run_all_action(&mut self, _: &RunAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.run_all(cx);
+    }
+
+    fn start(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
         // Bir sorgu çalışırken ikincisi başlatılmaz: bağlantı zaten meşgul, yenisi yalnızca
         // sırada bekler. Önce durdurmak gerekir.
-        if matches!(self.outcome, Outcome::Running) {
+        if matches!(self.outcome, Outcome::Running) || statements.is_empty() {
             return;
         }
-        let Some(sql) = self.editor.read(cx).sql_to_run() else {
-            return;
-        };
-        let sql_for_history = sql.clone();
         self.cancel_requested = false;
         self.cancel_error = None;
-        self.started = Some(Instant::now());
+        self.results.clear();
+        self.selected_result = 0;
+        self.grid_subscriptions.clear();
+        let started = Instant::now();
+        self.started = Some(started);
         // Uzun sorgularda geçen süre canlı görünsün.
         self.tick_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -178,62 +212,177 @@ impl QueryTab {
         let pool = Pool::global(cx);
         self.outcome = Outcome::Running;
         self.run_task = Some(cx.spawn(async move |this, cx| {
-            let (result, elapsed) = cx
-                .background_spawn(async move {
-                    let started = Instant::now();
-                    let result = pool.run(connection_id, &config, |driver| {
-                        driver.execute(&sql, ROW_LIMIT)
-                    });
-                    (result, started.elapsed())
-                })
-                .await;
+            for sql in statements {
+                let (pool, config, query) = (pool.clone(), config.clone(), sql.clone());
+                let (result, elapsed) = cx
+                    .background_spawn(async move {
+                        let started = Instant::now();
+                        let result = pool.run(connection_id, &config, |driver| {
+                            driver.execute(&query, ROW_LIMIT)
+                        });
+                        (result, started.elapsed())
+                    })
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        this.finish_statement(sql, result, elapsed, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
             this.update(cx, |this, cx| {
-                this.elapsed = Some(elapsed);
+                this.elapsed = Some(started.elapsed());
                 this.started = None;
                 this.tick_task = None;
-                let cancelled = std::mem::take(&mut this.cancel_requested);
-                this.outcome = match result {
-                    Ok(QueryOutcome::Rows { result, truncated }) => {
-                        let quote = this.config.kind.quote_char();
-                        let grid = cx.new(|cx| {
-                            DataGrid::new(result, truncated, cx).with_export_target("sonuc", quote)
-                        });
-                        this.grid_subscription =
-                            Some(cx.subscribe(&grid, |this, grid, event, cx| match event {
-                                DataGridEvent::ValueEditorRequested { row, column } => {
-                                    this.view_value(&grid, *row, *column, cx);
-                                }
-                                DataGridEvent::LoadMore { offset } => {
-                                    if let Some(sql) = this.last_sql.clone() {
-                                        this.more_task = Some(crate::data_grid::load_more_rows(
-                                            grid,
-                                            this.connection_id,
-                                            this.config.clone(),
-                                            sql,
-                                            *offset,
-                                            cx,
-                                        ));
-                                    }
-                                }
-                                DataGridEvent::SortRequested(_) => {}
-                            }));
-                        this.last_sql = Some(sql_for_history.clone());
-                        Outcome::Rows(grid)
-                    }
-                    Ok(QueryOutcome::Affected(count)) => {
-                        // CREATE / ALTER / DROP olabilir: tamamlama adlarını tazele.
-                        this.load_catalog(cx);
-                        Outcome::Affected(count)
-                    }
-                    Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
-                    Err(error) => Outcome::Failed(error.to_string()),
-                };
-                this.record_history(sql_for_history, elapsed, cx);
+                this.cancel_requested = false;
+                // Hata varsa onu, yoksa sonuncuyu göster.
+                this.selected_result = this
+                    .results
+                    .iter()
+                    .position(|r| matches!(r.outcome, Outcome::Failed(_) | Outcome::Cancelled(_)))
+                    .unwrap_or(this.results.len().saturating_sub(1));
+                this.outcome = this
+                    .results
+                    .get(this.selected_result)
+                    .map(|r| r.outcome.clone())
+                    .unwrap_or(Outcome::Empty);
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Bir ifade bitti: sonucunu kaydeder. Devam edilsin mi (hata/iptal yoksa)?
+    fn finish_statement(
+        &mut self,
+        sql: String,
+        result: Result<QueryOutcome, crate::db::DbError>,
+        elapsed: Duration,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cancelled = self.cancel_requested;
+        let outcome = match result {
+            Ok(QueryOutcome::Rows { result, truncated }) => {
+                let quote = self.config.kind.quote_char();
+                let grid = cx.new(|cx| {
+                    DataGrid::new(result, truncated, cx).with_export_target("sonuc", quote)
+                });
+                let grid_sql = sql.clone();
+                self.grid_subscriptions
+                    .push(
+                        cx.subscribe(&grid, move |this, grid, event, cx| match event {
+                            DataGridEvent::ValueEditorRequested { row, column } => {
+                                this.view_value(&grid, *row, *column, cx);
+                            }
+                            DataGridEvent::LoadMore { offset } => {
+                                this.more_task = Some(crate::data_grid::load_more_rows(
+                                    grid,
+                                    this.connection_id,
+                                    this.config.clone(),
+                                    grid_sql.clone(),
+                                    *offset,
+                                    cx,
+                                ));
+                            }
+                            DataGridEvent::SortRequested(_) => {}
+                        }),
+                    );
+                Outcome::Rows(grid)
+            }
+            Ok(QueryOutcome::Affected(count)) => {
+                // CREATE / ALTER / DROP olabilir: tamamlama adlarını tazele.
+                self.load_catalog(cx);
+                Outcome::Affected(count)
+            }
+            Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
+            Err(error) => Outcome::Failed(error.to_string()),
+        };
+        let keep_going =
+            !cancelled && !matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled(_));
+        self.record_history(&sql, &outcome, elapsed, cx);
+        self.results.push(RunResult { sql, outcome });
+        cx.notify();
+        keep_going
+    }
+
+    fn select_result(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(result) = self.results.get(ix) {
+            self.selected_result = ix;
+            if !matches!(self.outcome, Outcome::Running) {
+                self.outcome = result.outcome.clone();
+            }
+            cx.notify();
+        }
+    }
+
+    /// Birden çok sonuç varsa üstte sekmeler: "1 · 12 satır", "2 · hata"...
+    fn render_result_tabs(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.results.len() < 2 {
+            return None;
+        }
+        let running = matches!(self.outcome, Outcome::Running);
+        Some(
+            div()
+                .id("result-tabs")
+                .flex_shrink_0()
+                .h(px(30.))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .overflow_x_scroll()
+                .border_b_1()
+                .border_color(theme::line())
+                .bg(theme::bg_panel())
+                .children(self.results.iter().enumerate().map(|(ix, result)| {
+                    let (label, color) = match &result.outcome {
+                        Outcome::Rows(grid) => (
+                            format!("{} satır", grid.read(cx).row_count()),
+                            theme::text(),
+                        ),
+                        Outcome::Affected(count) => {
+                            (format!("{count} etkilendi"), theme::text_muted())
+                        }
+                        Outcome::Failed(_) => ("hata".to_string(), theme::danger()),
+                        Outcome::Cancelled(_) => ("durduruldu".to_string(), theme::text_muted()),
+                        _ => (String::new(), theme::text_muted()),
+                    };
+                    let active = ix == self.selected_result && !running;
+                    div()
+                        .id(("result-tab", ix))
+                        .h(px(22.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(active, |tab| tab.bg(theme::bg_raised()))
+                        .hover(|tab| tab.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_result(ix, cx)))
+                        .tooltip(crate::tooltip::text_tooltip(result.sql.clone()))
+                        .child(
+                            div()
+                                .text_color(theme::text_faint())
+                                .child(format!("{}", ix + 1)),
+                        )
+                        .child(div().text_color(color).child(label))
+                }))
+                .when(running, |tabs| {
+                    tabs.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .child(format!("{}. ifade çalışıyor…", self.results.len() + 1)),
+                    )
+                }),
+        )
     }
 
     pub fn editor_text(&self, cx: &App) -> String {
@@ -247,8 +396,14 @@ impl QueryTab {
     }
 
     /// Biten bir çalıştırmayı geçmiş dosyasına ekler (arka planda).
-    fn record_history(&mut self, sql: String, elapsed: Duration, cx: &mut Context<Self>) {
-        let (ok, summary) = match &self.outcome {
+    fn record_history(
+        &mut self,
+        sql: &str,
+        outcome: &Outcome,
+        elapsed: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let (ok, summary) = match outcome {
             Outcome::Rows(grid) => {
                 let rows = grid.read(cx).row_count();
                 (true, format!("{rows} satır"))
@@ -571,6 +726,22 @@ impl QueryTab {
             .child(div().text_xs().text_color(theme::text_faint()).child("⌘↵"))
             .child(
                 div()
+                    .id("run-all")
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .when(running, |button| button.opacity(0.5))
+                    .on_click(cx.listener(|this, _, _, cx| this.run_all(cx)))
+                    .child("Tümünü çalıştır ⇧⌘↵"),
+            )
+            .child(
+                div()
                     .id("toggle-history")
                     .h(px(26.))
                     .px_2()
@@ -677,6 +848,7 @@ impl Render for QueryTab {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::cancel_action))
             .on_action(cx.listener(Self::toggle_history_action))
+            .on_action(cx.listener(Self::run_all_action))
             .size_full()
             .relative()
             .flex()
@@ -699,6 +871,7 @@ impl Render for QueryTab {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
+                    .children(self.render_result_tabs(cx))
                     .child(self.render_outcome()),
             )
             .children(self.render_history(cx))

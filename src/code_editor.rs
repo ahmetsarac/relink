@@ -328,6 +328,12 @@ impl CodeEditor {
         cx.notify();
     }
 
+    /// Seçili metin (seçim yoksa `None`).
+    pub fn selected_text(&self) -> Option<String> {
+        (!self.selected_range.is_empty())
+            .then(|| self.content[self.selected_range.clone()].to_string())
+    }
+
     /// Çalıştırılacak SQL: seçim varsa seçim, yoksa imlecin bulunduğu ifade.
     pub fn sql_to_run(&self) -> Option<String> {
         let text = if self.selected_range.is_empty() {
@@ -1651,43 +1657,86 @@ fn highlight_runs(line: &str, font: &gpui::Font) -> Vec<TextRun> {
 /// `cursor`'un içinde bulunduğu SQL ifadesinin aralığı. İfadeler `;` ile ayrılır;
 /// tırnak içindeki ve `--` yorumlarındaki `;` sayılmaz. İmleç iki ifade arasındaki
 /// boşluktaysa bir öncekini seçer.
-pub fn statement_at(text: &str, cursor: usize) -> Range<usize> {
+/// Metni `;` ile ifadelere böler (ham parçalar, boşlar dahil). Metin sabitleri ('...'),
+/// tırnaklı adlar ("..." / `...`), `--` ve `/* */` yorumları, Postgres'in `$$...$$`
+/// gövdeleri içindeki `;` bölmez.
+fn raw_statements(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
     let mut statements = Vec::new();
     let mut start = 0;
-    let mut quote: Option<char> = None;
-    let mut in_comment = false;
-    let mut chars = text.char_indices().peekable();
-    while let Some((ix, ch)) = chars.next() {
-        if in_comment {
-            in_comment = ch != '\n';
-            continue;
-        }
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '-' if chars.peek().map(|(_, next)| *next) == Some('-') => in_comment = true,
-                ';' => {
-                    statements.push(start..ix + 1);
-                    start = ix + 1;
+    let mut ix = 0;
+    while ix < bytes.len() {
+        match bytes[ix] {
+            q @ (b'\'' | b'"' | b'`') => {
+                ix += 1;
+                while ix < bytes.len() && bytes[ix] != q {
+                    ix += 1;
                 }
-                _ => {}
-            },
+            }
+            b'-' if bytes.get(ix + 1) == Some(&b'-') => {
+                while ix < bytes.len() && bytes[ix] != b'\n' {
+                    ix += 1;
+                }
+            }
+            b'/' if bytes.get(ix + 1) == Some(&b'*') => {
+                ix += 2;
+                while ix + 1 < bytes.len() && !(bytes[ix] == b'*' && bytes[ix + 1] == b'/') {
+                    ix += 1;
+                }
+                ix += 1;
+            }
+            b'$' => {
+                // $etiket$ ... $etiket$ (etiket boş olabilir: $$).
+                let tag_end = text[ix + 1..]
+                    .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .map(|n| ix + 1 + n);
+                if let Some(end) = tag_end.filter(|end| bytes.get(*end) == Some(&b'$')) {
+                    let tag = &text[ix..=end];
+                    if let Some(close) = text[end + 1..].find(tag) {
+                        ix = end + 1 + close + tag.len() - 1;
+                    } else {
+                        ix = bytes.len();
+                    }
+                }
+            }
+            b';' => {
+                statements.push(start..ix + 1);
+                start = ix + 1;
+            }
+            _ => {}
+        }
+        ix += 1;
+    }
+    statements.push(start..text.len().max(start));
+    statements
+}
+
+/// Yalnızca yorum ve boşluktan oluşan parça mı?
+fn is_blank_statement(text: &str) -> bool {
+    let mut rest = text.trim();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map(|(_, tail)| tail).unwrap_or("");
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map(|(_, tail)| tail).unwrap_or("");
+        } else {
+            break;
         }
     }
-    statements.push(start..text.len());
+    rest.trim_end_matches(';').trim().is_empty()
+}
 
-    let is_blank = |range: &Range<usize>| {
-        text[range.clone()]
-            .lines()
-            .all(|line| line.trim().is_empty() || line.trim_start().starts_with("--"))
-            || text[range.clone()]
-                .trim()
-                .trim_end_matches(';')
-                .trim()
-                .is_empty()
-    };
+/// Metindeki boş olmayan ifadeler ("Tümünü çalıştır" için).
+pub fn split_statements(text: &str) -> Vec<Range<usize>> {
+    raw_statements(text)
+        .into_iter()
+        .filter(|range| !is_blank_statement(&text[range.clone()]))
+        .collect()
+}
+
+pub fn statement_at(text: &str, cursor: usize) -> Range<usize> {
+    let statements = raw_statements(text);
     let ix = statements
         .iter()
         .position(|range| cursor <= range.end && cursor >= range.start)
@@ -1695,7 +1744,7 @@ pub fn statement_at(text: &str, cursor: usize) -> Range<usize> {
     // İmleç boş bir parçadaysa (örn. son `;`'den sonra) öncekine dön.
     let ix = (0..=ix)
         .rev()
-        .find(|ix| !is_blank(&statements[*ix]))
+        .find(|ix| !is_blank_statement(&text[statements[*ix].clone()]))
         .unwrap_or(ix);
     statements[ix].clone()
 }
@@ -1721,6 +1770,18 @@ mod pure_tests {
         // Sondaki boşlukta: son ifade.
         let last = statement_at(text, text.len());
         assert_eq!(text[last].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
+    }
+
+    #[test]
+    fn splits_scripts() {
+        let text = "SELECT 1; /* a;b */ SELECT 2;\n-- c;d\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;\nSELECT $tag$x;y$tag$;\n  -- son\n";
+        let parts: Vec<&str> = split_statements(text)
+            .into_iter()
+            .map(|r| text[r].trim())
+            .collect();
+        assert_eq!(parts.len(), 4, "{parts:?}");
+        assert!(parts[2].contains("RETURN 1; END;"));
+        assert!(parts[3].ends_with("$tag$x;y$tag$;"));
     }
 
     #[test]

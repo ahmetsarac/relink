@@ -1182,6 +1182,10 @@ fn tree_row(
                 .flex_shrink_0()
                 .text_color(icon_color),
         )
+        // Uzun adlar kesilir; tamamı ipucunda.
+        .when(label.chars().count() > 28, |row| {
+            row.tooltip(crate::tooltip::text_tooltip(label.clone()))
+        })
         .child(div().truncate().child(label))
 }
 
