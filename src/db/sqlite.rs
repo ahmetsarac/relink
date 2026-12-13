@@ -55,7 +55,11 @@ impl DbDriver for SqliteDriver {
             .ok()
             .flatten();
         sql.map(|sql| format!("{};", sql.trim_end_matches(';')))
-            .ok_or_else(|| DbError(format!("{name} tanımı yok (otomatik oluşturulmuş olabilir)")))
+            .ok_or_else(|| {
+                DbError(format!(
+                    "{name} tanımı yok (otomatik oluşturulmuş olabilir)"
+                ))
+            })
     }
 
     fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {

@@ -98,6 +98,9 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   domain, bileşik) klasörleri; MySQL'de Functions (fonksiyon ve prosedürler). Görünümler
   çift tıkla veri sekmesinde açılır; fonksiyon, sequence, tip, index ve trigger'a çift
   tıklayınca tanımı (CREATE ...) yeni bir SQL sekmesinde açılır.
+- **Tamamlama eklemeleri:** sık SQL fonksiyonları (`count(`, `coalesce(`...), alt sorgu ve
+  CTE takma adları (`FROM (SELECT ...) s` → `s.`), CTE adları tablo gibi; `SELECT *`
+  sonrası ⌃Space yıldızı ifadedeki tabloların sütun listesine açar.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -118,8 +121,6 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Faz 2 — İyileştirmeler
-- [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
-  bir tablonun sütunlarını tek seferde `*` yerine yazmak.
 - [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
 - [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).

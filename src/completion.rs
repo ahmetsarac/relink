@@ -37,6 +37,7 @@ pub enum Kind {
     Table,
     Keyword,
     Schema,
+    Function,
 }
 
 impl Kind {
@@ -46,9 +47,47 @@ impl Kind {
             Kind::Table => "tablo",
             Kind::Keyword => "sözcük",
             Kind::Schema => "şema",
+            Kind::Function => "fonks.",
         }
     }
 }
+
+/// Sık kullanılan SQL fonksiyonları (üç veritabanında da ya da çoğunda olanlar).
+const FUNCTIONS: &[&str] = &[
+    "abs",
+    "avg",
+    "cast",
+    "ceil",
+    "coalesce",
+    "concat",
+    "count",
+    "current_date",
+    "current_timestamp",
+    "date",
+    "date_trunc",
+    "extract",
+    "floor",
+    "greatest",
+    "ifnull",
+    "json_extract",
+    "least",
+    "length",
+    "lower",
+    "max",
+    "min",
+    "now",
+    "nullif",
+    "replace",
+    "round",
+    "string_agg",
+    "group_concat",
+    "substr",
+    "substring",
+    "sum",
+    "to_char",
+    "trim",
+    "upper",
+];
 
 #[derive(Clone, Debug)]
 pub struct Suggestion {
@@ -161,8 +200,54 @@ impl Catalog {
             fresh
         });
 
+        // Alt sorgular ve CTE'ler: `(SELECT a, b AS c ...) s` → s(a, c).
+        let derived = derived_tables(&text[statement.clone()]);
+
+        // `SELECT *` sonrası ⌃Space: yıldızı ifadedeki tabloların sütunlarına aç.
+        if forced && prefix.is_empty() && text[..start].trim_end().ends_with('*') {
+            let star = text[..start].trim_end().len() - 1;
+            let mut names: Vec<String> = Vec::new();
+            let several = unique_refs.len() > 1;
+            for r in &unique_refs {
+                if let Some(table) = self.find_table(r.schema.as_deref(), &r.name) {
+                    let prefix = r.alias.clone().unwrap_or_else(|| table.name.clone());
+                    for column in &table.columns {
+                        let column = self.quote_if_needed(column);
+                        names.push(if several {
+                            format!("{prefix}.{column}")
+                        } else {
+                            column
+                        });
+                    }
+                }
+            }
+            if !names.is_empty() {
+                return Some(Completions {
+                    range: star..cursor,
+                    items: vec![Suggestion {
+                        label: format!("* → {} sütun", names.len()),
+                        insert: names.join(", "),
+                        kind: Kind::Column,
+                        detail: "yıldızı aç".into(),
+                    }],
+                });
+            }
+        }
+
         let mut items = Vec::new();
         if let Some(qualifier) = qualifier {
+            if let Some((alias, columns)) = derived
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(&qualifier))
+            {
+                let items: Vec<Suggestion> =
+                    columns.iter().map(|c| self.column(c, alias)).collect();
+                let items = rank(items, prefix);
+                return (!items.is_empty()).then_some(Completions {
+                    range: start..cursor,
+                    items,
+                });
+            }
             // `x.` : önce takma ad / tablo, yoksa şema.
             let table = refs
                 .iter()
@@ -213,6 +298,28 @@ impl Catalog {
                     }
                 }
             }
+            for (alias, derived_columns) in &derived {
+                for column in derived_columns {
+                    if !seen.contains_key(&column.to_lowercase()) {
+                        seen.insert(column.to_lowercase(), columns.len());
+                        columns.push(self.column(column, alias));
+                    }
+                }
+            }
+            let lower = !prefix.is_empty() && prefix.chars().all(|c| !c.is_uppercase());
+            let functions = FUNCTIONS.iter().map(|name| Suggestion {
+                label: format!("{name}()"),
+                insert: format!(
+                    "{}(",
+                    if lower {
+                        name.to_string()
+                    } else {
+                        name.to_uppercase()
+                    }
+                ),
+                kind: Kind::Function,
+                detail: String::new(),
+            });
             let tables = self.tables.iter().map(|t| self.table(t));
             let keywords = KEYWORDS.iter().map(|keyword| Suggestion {
                 label: keyword.to_string(),
@@ -233,11 +340,20 @@ impl Catalog {
             });
 
             if wants_table {
+                for (alias, _) in &derived {
+                    items.push(Suggestion {
+                        label: alias.clone(),
+                        insert: alias.clone(),
+                        kind: Kind::Table,
+                        detail: "CTE".into(),
+                    });
+                }
                 items.extend(tables);
                 items.extend(schemas);
                 items.extend(keywords);
             } else {
                 items.extend(columns);
+                items.extend(functions);
                 items.extend(keywords);
                 items.extend(tables);
                 items.extend(schemas);
@@ -268,6 +384,138 @@ impl Catalog {
             detail: table.schema.clone(),
         }
     }
+}
+
+/// `(` ile eşleşen `)`'nin yeri (metin sabitlerini atlayarak).
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut quote: Option<char> = None;
+    for (ix, ch) in text[open..].char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' | '`' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(open + ix);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// Bir SELECT'in sütun listesindeki adlar: `a, t.b, x + 1 AS c` → a, b, c.
+fn select_list_names(body: &str) -> Vec<String> {
+    let upper = body.to_uppercase();
+    let Some(select) = upper.find("SELECT") else {
+        return Vec::new();
+    };
+    // Üst seviyedeki FROM'a kadar (iç parantezleri atla).
+    let list_start = select + 6;
+    let mut depth = 0;
+    let mut end = body.len();
+    let bytes = upper.as_bytes();
+    let mut ix = list_start;
+    while ix < bytes.len() {
+        match bytes[ix] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'F' if depth == 0
+                && upper[ix..].starts_with("FROM")
+                && (ix == 0 || !bytes[ix - 1].is_ascii_alphanumeric()) =>
+            {
+                end = ix;
+                break;
+            }
+            _ => {}
+        }
+        ix += 1;
+    }
+    // Üst seviyedeki virgüllerle böl.
+    let list = &body[list_start..end];
+    let mut items = Vec::new();
+    let (mut depth, mut from) = (0, 0);
+    for (ix, ch) in list.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(&list[from..ix]);
+                from = ix + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&list[from..]);
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let item = item.trim();
+            if item.is_empty() || item.ends_with('*') {
+                return None;
+            }
+            // Son sözcük takma addır (AS olsun olmasın) ya da `t.sütun`'un sütunu.
+            let last = item
+                .rsplit(|ch: char| ch.is_whitespace() || ch == '.')
+                .next()
+                .unwrap_or(item)
+                .trim_matches(|ch| ch == '"' || ch == '`');
+            (!last.is_empty() && last.chars().all(is_ident_char)).then(|| last.to_string())
+        })
+        .collect()
+}
+
+/// İfadedeki alt sorgular (`(SELECT ...) [AS] ad`) ve CTE'ler (`WITH ad AS (SELECT ...)`):
+/// (ad, sütunları).
+fn derived_tables(statement: &str) -> Vec<(String, Vec<String>)> {
+    let upper = statement.to_uppercase();
+    let mut found = Vec::new();
+    let mut ix = 0;
+    while let Some(at) = statement[ix..].find('(') {
+        let open = ix + at;
+        ix = open + 1;
+        let inner_start = open + 1;
+        if !upper[inner_start..].trim_start().starts_with("SELECT") {
+            continue;
+        }
+        let Some(close) = matching_paren(statement, open) else {
+            break;
+        };
+        let body = &statement[inner_start..close];
+        let columns = select_list_names(body);
+        // CTE: önünde "ad AS".
+        let head: Vec<&str> = statement[..open].split_whitespace().rev().take(2).collect();
+        let cte_name = match head.as_slice() {
+            [as_kw, name] if as_kw.eq_ignore_ascii_case("AS") => Some(
+                name.trim_start_matches(',')
+                    .trim_matches(|c| c == '"' || c == '`')
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        let name = cte_name.or_else(|| {
+            // Alt sorgu: arkasında "[AS] ad".
+            let mut words = statement[close + 1..].split_whitespace();
+            let first = words.next()?;
+            let alias = if first.eq_ignore_ascii_case("AS") {
+                words.next()?
+            } else {
+                first
+            };
+            let alias = alias.trim_end_matches([',', ';', ')']);
+            (alias.chars().all(is_ident_char) && !is_keyword(alias)).then(|| alias.to_string())
+        });
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            found.push((name, columns));
+        }
+    }
+    found
 }
 
 /// Öneki büyük/küçük harf ayırmadan süzer: önce önekle başlayanlar, sonra içerenler; her
@@ -626,6 +874,35 @@ mod tests {
         assert_eq!(
             labels("SELECT x.tot| FROM orders o JOIN orders x ON 1=1"),
             vec!["sütun:total"]
+        );
+    }
+
+    #[test]
+    fn functions_subqueries_and_star() {
+        // Fonksiyonlar.
+        assert!(labels("SELECT coal| FROM orders").contains(&"fonks.:coalesce()".to_string()));
+        // Alt sorgu takma adı.
+        assert_eq!(
+            labels("SELECT s.| FROM (SELECT id, total * 2 AS double_total FROM orders) s"),
+            vec!["sütun:id", "sütun:double_total"]
+        );
+        // CTE.
+        assert_eq!(
+            labels("WITH big AS (SELECT o.id, o.total FROM orders o) SELECT big.t| FROM big"),
+            vec!["sütun:total"]
+        );
+        assert!(
+            labels("WITH big AS (SELECT id FROM orders) SELECT * FROM b|")
+                .contains(&"tablo:big".to_string())
+        );
+        // Yıldız açma.
+        let text = "SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id";
+        let c = catalog().complete(text, "SELECT *".len(), true).unwrap();
+        assert_eq!(c.range, 7..8);
+        assert!(
+            c.items[0]
+                .insert
+                .starts_with("o.id, o.customer_id, o.total, o.created_at, c.id")
         );
     }
 

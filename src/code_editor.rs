@@ -1109,6 +1109,7 @@ impl CodeEditor {
                     Kind::Table => theme::icon_table(),
                     Kind::Keyword => theme::syntax_keyword(),
                     Kind::Schema => theme::icon_schema(),
+                    Kind::Function => theme::syntax_number(),
                 };
                 div()
                     .id(("completion", ix))
