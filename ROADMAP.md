@@ -58,6 +58,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   kapat, ⌘1…⌘9 sekmeye git, ⌃⇥ / ⌃⇧⇥ ya da ⇧⌘] / ⇧⌘[ sonraki/önceki sekme, ⌘R yenile
   (SQL sekmesinde çalıştır), ⌘F filtreye git, ⌘B kenar çubuğu, ⌘M küçült, ⌘Q çık.
   Kaydedilmemiş değişikliği olan sekme kapatılırken sorar.
+- **Sorgu geçmişi ve oturum:** her çalıştırma (süre, sonuç, hata) bağlantıya göre
+  `history.jsonl`'e yazılır; SQL sekmesinde "Geçmiş" / ⌘Y aranabilir paneli açar, tıklanan
+  sorgu editöre gelir. Açık sekmeler (SQL metniyle), görünen sekme, kenar çubuğu ve pencere
+  boyutu iki saniyede bir ve çıkışta `session.json`'a kaydedilir, açılışta geri gelir.
+  Bağlantıların kalıcı kimliği (`uid`) var; ad değişse de geçmiş ve sekmeler bağlı kalır.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -75,12 +80,11 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-2. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-3. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-4. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
+1. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+2. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+3. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
    planda gelir; çizim zaten virtualize, sınır bellek ve ağ için).
-5. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+4. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
@@ -93,7 +97,6 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 - [ ] Sidebar'da kesilen adlar için ipucu (tooltip).
 - [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.
 - [ ] Editörde çok satırlı `/* */` vurgusu; uzun satırlarda yatay kaydırma çubuğu.
-- [ ] Pencere boyutunu ve açık sekmeleri hatırlamak.
 - [ ] Dialog'da Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş.
 - [ ] Bağlantı formundaki metin kutularında da geri al / yinele.
 - [ ] Bağlantı satırında gecikme rozeti (`<1 ms`).

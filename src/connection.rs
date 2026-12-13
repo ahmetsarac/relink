@@ -89,6 +89,11 @@ fn is_default_ssl(mode: &SslMode) -> bool {
 /// boş alanlar dosyaya hiç yazılmaz, dosya sade kalır.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionConfig {
+    /// Kalıcı kimlik: sorgu geçmişi ve açık sekmeler bağlantıyı bununla bulur (ad
+    /// değişebilir, iki bağlantı aynı adı taşıyabilir). Eski dosyalarda yoksa yüklenirken
+    /// verilir.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uid: String,
     pub name: String,
     pub kind: DbKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]

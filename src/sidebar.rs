@@ -182,13 +182,31 @@ impl Sidebar {
     pub fn new() -> Self {
         let connections = match storage::load_connections() {
             Ok(list) if list.is_empty() => {
-                let connections = Self::sample_connections();
+                let mut connections = Self::sample_connections();
+                for config in &mut connections {
+                    config.uid = uuid::Uuid::new_v4().to_string();
+                }
                 if let Err(error) = storage::save_connections(&connections) {
                     log::error!("bağlantılar kaydedilemedi: {error}");
                 }
                 connections
             }
-            Ok(list) => list,
+            Ok(mut list) => {
+                // Kimliği olmayan (eski) bağlantılara kimlik ver ve kaydet.
+                let mut changed = false;
+                for config in &mut list {
+                    if config.uid.is_empty() {
+                        config.uid = uuid::Uuid::new_v4().to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Err(error) = storage::save_connections(&list) {
+                        log::error!("bağlantılar kaydedilemedi: {error}");
+                    }
+                }
+                list
+            }
             Err(error) => {
                 log::error!("bağlantılar okunamadı: {error}");
                 Vec::new()
@@ -507,6 +525,14 @@ impl Sidebar {
     }
 
     /// Yeni bir bağlantıyı listenin sonuna ekler ve diske kaydeder.
+    /// Kalıcı kimliğiyle bir bağlantı (açık sekmeleri geri yüklerken).
+    pub fn connection_by_uid(&self, uid: &str) -> Option<(usize, ConnectionConfig)> {
+        self.nodes
+            .iter()
+            .find(|node| node.config.uid == uid)
+            .map(|node| (node.id, node.config.clone()))
+    }
+
     /// ⌘T için bağlantı: ağaçta seçili olanın bağlantısı, yoksa ilk bağlantı.
     pub fn current_connection(&self) -> Option<(usize, ConnectionConfig)> {
         let selected = self.selected.as_ref().map(|key| match key {
@@ -521,7 +547,10 @@ impl Sidebar {
             .map(|node| (node.id, node.config.clone()))
     }
 
-    pub fn add_connection(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
+    pub fn add_connection(&mut self, mut config: ConnectionConfig, cx: &mut Context<Self>) {
+        if config.uid.is_empty() {
+            config.uid = uuid::Uuid::new_v4().to_string();
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.nodes.push(ConnectionNode::new(id, config));
@@ -534,12 +563,14 @@ impl Sidebar {
     pub fn update_connection(
         &mut self,
         id: usize,
-        config: ConnectionConfig,
+        mut config: ConnectionConfig,
         cx: &mut Context<Self>,
     ) {
         let Some(node) = self.node_mut(id) else {
             return;
         };
+        // Düzenleme formu kimliği bilmez: eskisini koru (geçmiş ve sekmeler bağlı kalsın).
+        config.uid = node.config.uid.clone();
         *node = ConnectionNode::new(id, config);
         // Açık bağlantı eski ayarlarla kurulmuştu: kapat, bir sonraki işlem yenisini açar.
         Pool::global(cx).forget(id);

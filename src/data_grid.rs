@@ -249,6 +249,11 @@ impl DataGrid {
         self
     }
 
+    /// Sonuçtaki satır sayısı (yeni eklenenler hariç).
+    pub fn row_count(&self) -> usize {
+        self.result.rows.len()
+    }
+
     fn base_rows(&self) -> usize {
         self.result.rows.len()
     }

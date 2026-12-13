@@ -62,6 +62,14 @@ impl TableTab {
         &self.config
     }
 
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    pub fn table(&self) -> &str {
+        &self.table
+    }
+
     pub fn new(
         connection_id: usize,
         config: ConnectionConfig,

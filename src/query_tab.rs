@@ -14,16 +14,28 @@ use crate::connection::{ConnectionConfig, DbKind};
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
 use crate::db::{QueryOutcome, ROW_LIMIT};
+use crate::storage::{self, HistoryEntry};
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::value_editor::ValueEditor;
 
-actions!(query_tab, [CancelQuery]);
+actions!(query_tab, [CancelQuery, ToggleHistory]);
 
 const CONTEXT: &str = "QueryTab";
 
 pub fn bind_keys(cx: &mut App) {
     // ⌘. macOS'ta "durdur" kısayoludur (Terminal, Xcode...).
-    cx.bind_keys([KeyBinding::new("cmd-.", CancelQuery, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-.", CancelQuery, Some(CONTEXT)),
+        KeyBinding::new("cmd-y", ToggleHistory, Some(CONTEXT)),
+    ]);
+}
+
+/// Sağdan açılan geçmiş paneli: bu bağlantıda çalıştırılan sorgular, en yeni üstte.
+struct HistoryPanel {
+    entries: Vec<HistoryEntry>,
+    filter: Entity<TextInput>,
+    _subscription: Subscription,
 }
 
 enum Outcome {
@@ -54,6 +66,9 @@ pub struct QueryTab {
     /// İptal isteği gönderilemediyse sebebi.
     cancel_error: Option<String>,
     catalog_task: Option<Task<()>>,
+    /// Açık geçmiş paneli.
+    history: Option<HistoryPanel>,
+    history_task: Option<Task<()>>,
     _subscription: Subscription,
     grid_subscription: Option<Subscription>,
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
@@ -83,6 +98,8 @@ impl QueryTab {
             cancel_task: None,
             cancel_error: None,
             catalog_task: None,
+            history: None,
+            history_task: None,
             _subscription: subscription,
             grid_subscription: None,
             value_viewer: None,
@@ -136,6 +153,7 @@ impl QueryTab {
         let Some(sql) = self.editor.read(cx).sql_to_run() else {
             return;
         };
+        let sql_for_history = sql.clone();
         self.cancel_requested = false;
         self.cancel_error = None;
         self.started = Some(Instant::now());
@@ -191,11 +209,240 @@ impl QueryTab {
                     Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
                     Err(error) => Outcome::Failed(error.to_string()),
                 };
+                this.record_history(sql_for_history, elapsed, cx);
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    pub fn editor_text(&self, cx: &App) -> String {
+        self.editor.read(cx).text().to_string()
+    }
+
+    /// Kapanmadan önceki metni geri koyar (oturum geri yüklenirken).
+    pub fn restore_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_text(text, text.len(), cx));
+    }
+
+    /// Biten bir çalıştırmayı geçmiş dosyasına ekler (arka planda).
+    fn record_history(&mut self, sql: String, elapsed: Duration, cx: &mut Context<Self>) {
+        let (ok, summary) = match &self.outcome {
+            Outcome::Rows(grid) => {
+                let rows = grid.read(cx).row_count();
+                (true, format!("{rows} satır"))
+            }
+            Outcome::Affected(count) => (true, format!("{count} satır etkilendi")),
+            Outcome::Cancelled(_) => (false, "durduruldu".to_string()),
+            Outcome::Failed(error) => (false, error.lines().next().unwrap_or("").to_string()),
+            _ => return,
+        };
+        let entry = HistoryEntry {
+            connection: self.config.uid.clone(),
+            sql: sql.trim().to_string(),
+            at: chrono::Utc::now().timestamp(),
+            ms: elapsed.as_millis() as u64,
+            ok,
+            summary,
+        };
+        if let Some(panel) = &mut self.history {
+            panel.entries.insert(0, entry.clone());
+        }
+        cx.background_spawn(async move {
+            if let Err(error) = storage::append_history(&entry) {
+                log::warn!("geçmiş yazılamadı: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Geçmiş panelini açar/kapatır. Açarken kayıtlar arka planda okunur.
+    fn toggle_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.take().is_some() {
+            let focus = self.editor.focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        let filter = cx.new(|cx| TextInput::new("Geçmişte ara", cx));
+        let subscription = cx.subscribe_in(&filter, window, |this, _input, event, window, cx| {
+            match event {
+                // Enter: süzülmüş listedeki ilk sorguyu al.
+                TextInputEvent::Submit => {
+                    if let Some(sql) = this.filtered_history(cx).first().map(|e| e.sql.clone()) {
+                        this.use_history(sql, window, cx);
+                    }
+                }
+                TextInputEvent::Cancel => this.toggle_history(window, cx),
+            }
+        });
+        let focus = filter.focus_handle(cx);
+        window.focus(&focus, cx);
+        self.history = Some(HistoryPanel {
+            entries: Vec::new(),
+            filter,
+            _subscription: subscription,
+        });
+        let uid = self.config.uid.clone();
+        self.history_task = Some(cx.spawn(async move |this, cx| {
+            let entries = cx
+                .background_spawn(async move { storage::load_history(&uid).unwrap_or_default() })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(panel) = &mut this.history {
+                    panel.entries = entries;
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn toggle_history_action(
+        &mut self,
+        _: &ToggleHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_history(window, cx);
+    }
+
+    fn filtered_history(&self, cx: &App) -> Vec<&HistoryEntry> {
+        let Some(panel) = &self.history else {
+            return Vec::new();
+        };
+        let needle = panel.filter.read(cx).text().to_lowercase();
+        panel
+            .entries
+            .iter()
+            .filter(|entry| needle.is_empty() || entry.sql.to_lowercase().contains(&needle))
+            .take(300)
+            .collect()
+    }
+
+    /// Geçmişteki sorguyu editöre koyar (geri alınabilir) ve paneli kapatır.
+    fn use_history(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.replace_all(&sql, cx));
+        self.history = None;
+        let focus = self.editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn render_history(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let panel = self.history.as_ref()?;
+        let entries = self.filtered_history(cx);
+        let total = panel.entries.len();
+        let rows =
+            entries.into_iter().enumerate().map(|(ix, entry)| {
+                let when = chrono::DateTime::from_timestamp(entry.at, 0)
+                    .map(|time| {
+                        time.with_timezone(&chrono::Local)
+                            .format("%d.%m %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let sql = entry.sql.clone();
+                let preview: String = entry.sql.lines().take(3).collect::<Vec<_>>().join("\n");
+                div()
+                    .id(("history", ix))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(theme::line())
+                    .cursor_pointer()
+                    .hover(|row| row.bg(theme::hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.use_history(sql.clone(), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .child(when)
+                            .child(format!("{} ms", entry.ms))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(if entry.ok {
+                                        theme::success()
+                                    } else {
+                                        theme::danger()
+                                    })
+                                    .child(entry.summary.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::DATA_FONT)
+                            .text_xs()
+                            .text_color(theme::text())
+                            .max_h(px(54.))
+                            .overflow_hidden()
+                            .child(preview),
+                    )
+            });
+        Some(
+            div()
+                .absolute()
+                .top(px(40.))
+                .right_0()
+                .bottom_0()
+                .w(px(420.))
+                .flex()
+                .flex_col()
+                .bg(theme::bg_panel())
+                .border_l_1()
+                .border_color(theme::line_strong())
+                .shadow_lg()
+                .occlude()
+                .child(
+                    div()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(theme::line())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(format!("Sorgu geçmişi ({total})"))
+                                .child(div().text_color(theme::text_faint()).child("⌘Y kapat")),
+                        )
+                        .child(panel.filter.clone()),
+                )
+                .child(
+                    div()
+                        .id("history-list")
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .children(rows)
+                        .when(total == 0, |list| {
+                            list.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(theme::text_faint())
+                                    .child("Bu bağlantıda henüz sorgu çalıştırılmadı."),
+                            )
+                        }),
+                ),
+        )
     }
 
     /// Çalışan sorguyu durdurur. İstek arka planda gider (MySQL'de ikinci bir bağlantı
@@ -303,6 +550,25 @@ impl QueryTab {
                     .child("Çalıştır"),
             )
             .child(div().text_xs().text_color(theme::text_faint()).child("⌘↵"))
+            .child(
+                div()
+                    .id("toggle-history")
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(if self.history.is_some() {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_history(window, cx)))
+                    .child("Geçmiş ⌘Y"),
+            )
             .when(running, |toolbar| {
                 toolbar
                     .child(
@@ -391,6 +657,7 @@ impl Render for QueryTab {
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::cancel_action))
+            .on_action(cx.listener(Self::toggle_history_action))
             .size_full()
             .relative()
             .flex()
@@ -415,6 +682,7 @@ impl Render for QueryTab {
                     .overflow_hidden()
                     .child(self.render_outcome()),
             )
+            .children(self.render_history(cx))
             .when_some(self.value_viewer.as_ref(), |root, (viewer, _)| {
                 root.child(
                     div()

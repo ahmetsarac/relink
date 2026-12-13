@@ -28,7 +28,11 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::{
-    connection::ConnectionConfig, query_tab::QueryTab, sidebar::SidebarEvent, table_tab::TableTab,
+    connection::ConnectionConfig,
+    query_tab::QueryTab,
+    sidebar::SidebarEvent,
+    storage::{SavedTab, Session},
+    table_tab::TableTab,
 };
 
 actions!(
@@ -149,10 +153,15 @@ struct RootView {
     /// Kökün odağı: hiçbir şey odakta değilken menü ve kısayol eylemleri buraya gelsin.
     /// (gpui, eylemi dinleyen biri odak yolunda değilse menü öğesini devre dışı gösterir.)
     focus_handle: gpui::FocusHandle,
+    /// En son diske yazılan oturum: değişmediyse tekrar yazılmaz.
+    saved_session: Session,
+    /// Pencerenin son bilinen yeri (çıkışta kaydetmek için; o an pencere elde olmayabilir).
+    window_bounds: Option<(f32, f32, f32, f32)>,
+    _save_task: gpui::Task<()>,
 }
 
 impl RootView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|_| Sidebar::new());
         // `subscribe_in`: olay işleyicisine `window` da gelir (editöre odaklanmak için gerekli).
         let subscription = cx.subscribe_in(
@@ -190,9 +199,139 @@ impl RootView {
             next_query_number: 1,
             dialog: None,
             dialog_subscription: None,
-            sidebar_visible: true,
+            sidebar_visible: session.sidebar_visible,
             focus_handle: cx.focus_handle(),
+            saved_session: session.clone(),
+            window_bounds: session.window,
+            _save_task: Self::start_autosave(window, cx),
         }
+        .restored(session, window, cx)
+    }
+
+    // ---- Oturum: açık sekmeleri hatırlamak ----
+
+    /// Önceki oturumdaki sekmeleri yeniden açar. Bağlantısı silinmiş sekmeler atlanır.
+    fn restored(mut self, session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        for tab in session.tabs {
+            match tab {
+                SavedTab::Table {
+                    connection,
+                    schema,
+                    table,
+                } => {
+                    if let Some((id, config)) = self.sidebar.read(cx).connection_by_uid(&connection)
+                    {
+                        self.open_table(id, config, schema, table, cx);
+                    }
+                }
+                SavedTab::Query {
+                    connection,
+                    title,
+                    text,
+                } => {
+                    if let Some((id, config)) = self.sidebar.read(cx).connection_by_uid(&connection)
+                    {
+                        self.open_query(id, config, window, cx);
+                        if let Some(tab) = self.tabs.last_mut() {
+                            if let Some(number) = title
+                                .strip_prefix("SQL ")
+                                .and_then(|n| n.parse::<usize>().ok())
+                            {
+                                self.next_query_number = self.next_query_number.max(number + 1);
+                            }
+                            tab.title = title;
+                            if let TabKind::Query(view) = &tab.kind {
+                                view.update(cx, |view, cx| view.restore_text(&text, cx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.active_tab = session
+            .active
+            .filter(|ix| *ix < self.tabs.len())
+            .or(self.tabs.len().checked_sub(1));
+        self
+    }
+
+    /// Şu anki oturum: sekmeler, görünen sekme, kenar çubuğu, pencere.
+    fn current_session(&self, cx: &App) -> Session {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|tab| match &tab.kind {
+                TabKind::Table(view) => {
+                    let view = view.read(cx);
+                    SavedTab::Table {
+                        connection: view.config().uid.clone(),
+                        schema: view.schema().to_string(),
+                        table: view.table().to_string(),
+                    }
+                }
+                TabKind::Query(view) => SavedTab::Query {
+                    connection: view.read(cx).config().uid.clone(),
+                    title: tab.title.clone(),
+                    text: view.read(cx).editor_text(cx),
+                },
+            })
+            .collect();
+        Session {
+            tabs,
+            active: self.active_tab,
+            window: self.window_bounds,
+            sidebar_visible: self.sidebar_visible,
+        }
+    }
+
+    /// Oturum değiştiyse diske yazar (arka planda).
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        let session = self.current_session(cx);
+        if session == self.saved_session {
+            return;
+        }
+        self.saved_session = session.clone();
+        cx.background_spawn(async move {
+            if let Err(error) = storage::save_session(&session) {
+                log::warn!("oturum kaydedilemedi: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// İki saniyede bir oturumu kaydeder (değiştiyse). Ayrıca çıkışta son hali yazılır.
+    fn start_autosave(window: &mut Window, cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.on_app_quit(|this, cx| {
+            let session = this.current_session(cx);
+            async move {
+                if let Err(error) = storage::save_session(&session) {
+                    log::warn!("oturum kaydedilemedi: {error}");
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        let bounds = window.bounds();
+                        this.window_bounds = Some((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        ));
+                        this.save_session(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
     }
 
     // ---- Menü ve kısayol eylemleri ----
@@ -646,7 +785,14 @@ fn main() {
             value_editor::bind_keys(cx);
             query_tab::bind_keys(cx);
             install_menus_and_keys(cx);
-            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            let session = storage::load_session();
+            let bounds = match session.window {
+                Some((x, y, width, height)) if width > 200. && height > 200. => Bounds {
+                    origin: gpui::point(px(x), px(y)),
+                    size: size(px(width), px(height)),
+                },
+                _ => Bounds::centered(None, size(px(1200.), px(800.)), cx),
+            };
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -657,7 +803,7 @@ fn main() {
                     app_id: Some(APP_ID.to_string()),
                     ..Default::default()
                 },
-                |window, cx| cx.new(|cx| RootView::new(window, cx)),
+                |window, cx| cx.new(|cx| RootView::new(session, window, cx)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);
