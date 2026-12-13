@@ -9,7 +9,6 @@ use gpui::{InteractiveElement, StatefulInteractiveElement};
 
 use crate::assets::icon;
 use crate::connection::ConnectionConfig;
-use crate::connection::DbKind;
 use crate::db::pool::Pool;
 use crate::db::{ObjectKind, TableDetails};
 use crate::storage;
@@ -206,16 +205,6 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 impl Sidebar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let connections = match storage::load_connections() {
-            Ok(list) if list.is_empty() => {
-                let mut connections = Self::sample_connections();
-                for config in &mut connections {
-                    config.uid = uuid::Uuid::new_v4().to_string();
-                }
-                if let Err(error) = storage::save_connections(&connections) {
-                    log::error!("bağlantılar kaydedilemedi: {error}");
-                }
-                connections
-            }
             Ok(mut list) => {
                 // Kimliği olmayan (eski) bağlantılara kimlik ver ve kaydet.
                 let mut changed = false;
@@ -343,26 +332,6 @@ impl Sidebar {
         for id in ids {
             self.refresh_connection(id, cx);
         }
-    }
-
-    fn sample_connections() -> Vec<ConnectionConfig> {
-        vec![
-            ConnectionConfig {
-                name: String::from("local postgres"),
-                kind: DbKind::Postgres,
-                ..Default::default()
-            },
-            ConnectionConfig {
-                name: String::from("local mysql"),
-                kind: DbKind::MySql,
-                ..Default::default()
-            },
-            ConnectionConfig {
-                name: String::from("local sqlite"),
-                kind: DbKind::Sqlite,
-                ..Default::default()
-            },
-        ]
     }
 
     fn node_mut(&mut self, id: usize) -> Option<&mut ConnectionNode> {

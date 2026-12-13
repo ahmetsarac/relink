@@ -1087,9 +1087,46 @@ impl Render for NewConnectionDialog {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            // Formdayken başlığın solunda: veritabanı seçimine geri dön.
+                            .when(in_form && !editing, |header| {
+                                header.child(
+                                    div()
+                                        .id("back")
+                                        .size(px(24.))
+                                        .ml(px(-6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme::hover()))
+                                        .tooltip(crate::tooltip::text_tooltip(
+                                            "Veritabanı seçimine dön",
+                                        ))
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.step = Step::ChooseKind;
+                                            this.error = None;
+                                            this.test = TestState::Idle;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(icon::CHEVRON_LEFT)
+                                                .size(px(15.))
+                                                .text_color(theme::text_muted()),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
                     )
                     .child(div().text_color(theme::text_muted()).child(subtitle)),
             )
@@ -1112,16 +1149,6 @@ impl Render for NewConnectionDialog {
                                 cx.listener(|this, _event, _window, cx| this.test_connection(cx)),
                             ))
                             .child(div().flex_1())
-                    })
-                    .when(in_form && !editing, |footer| {
-                        footer.child(button("back", "Geri").on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.step = Step::ChooseKind;
-                                this.error = None;
-                                this.test = TestState::Idle;
-                                cx.notify();
-                            },
-                        )))
                     })
                     .child(button("cancel", "İptal").on_click(cx.listener(
                         |_this, _event, _window, cx| {

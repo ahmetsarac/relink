@@ -120,8 +120,9 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 - **Ayarlar (⌘, / kenar çubuğundaki dişli):** arayüz, editör ve grid yazı boyutu, satır
   partisi, yeni sekmelerde otomatik commit, prod onayı, açılışta sekmeleri geri yükleme.
   Hemen uygulanır, `settings.json`'a yazılır.
-- **Karşılama ekranı:** sekme yokken hızlı eylemler, etiketli bağlantı listesi (tıklayınca
-  SQL editörü) ve kısayol listesi.
+- **Karşılama ekranı:** hiç bağlantı yokken (ilk açılış) kenar çubuğu olmadan tam ekran
+  görünür: Yeni bağlantı, Ayarlar ve kısayol listesi. Uygulama artık örnek bağlantılarla
+  başlamıyor.
 - **Tablo yüklenirken Durdur:** uzun süren tablo yüklemesi de iptal edilebilir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.

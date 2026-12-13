@@ -25,6 +25,7 @@ pub mod icon {
     pub const LINK: &str = "icons/link.svg";
     pub const REFRESH: &str = "icons/refresh.svg";
     pub const SETTINGS: &str = "icons/settings.svg";
+    pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
 }
 
 /// (yol, içerik) çiftleri. `include_bytes!` yolu bu kaynak dosyaya göre çözer.
@@ -55,6 +56,10 @@ const FILES: &[(&str, &[u8])] = &[
     (
         icon::SETTINGS,
         include_bytes!("../assets/icons/settings.svg"),
+    ),
+    (
+        icon::CHEVRON_LEFT,
+        include_bytes!("../assets/icons/chevron-left.svg"),
     ),
 ];
 

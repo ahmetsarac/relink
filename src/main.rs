@@ -795,7 +795,6 @@ impl RootView {
                         .child(shortcut),
                 )
         };
-        let connections = self.sidebar.read(cx).connections();
         let shortcuts = [
             ("⌘↵", "İmleçteki ifadeyi çalıştır"),
             ("⇧⌘↵", "Tümünü çalıştır"),
@@ -861,64 +860,10 @@ impl RootView {
                                 ),
                             )
                             .child(
-                                action("welcome-new-query", "Yeni SQL editörü", "⌘T").on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.new_query(&NewQuery, window, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
                                 action("welcome-settings", "Ayarlar", "⌘,")
                                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                             ),
                     )
-                    .when(!connections.is_empty(), |page| {
-                        page.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .pb_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::text_muted())
-                                        .child("Bağlantılar: tıklayınca SQL editörü açılır"),
-                                )
-                                .children(connections.into_iter().map(|(id, config)| {
-                                    let open = config.clone();
-                                    div()
-                                        .id(("welcome-connection", id))
-                                        .h(px(30.))
-                                        .px_2()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(theme::hover()))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_query(id, open.clone(), window, cx)
-                                        }))
-                                        .child(
-                                            svg()
-                                                .path(assets::icon::DATABASE)
-                                                .size(px(14.))
-                                                .text_color(theme::icon_database()),
-                                        )
-                                        .child(config.name.clone())
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::text_faint())
-                                                .child(config.kind.to_string()),
-                                        )
-                                        .children(badge::connection_badge(&config))
-                                })),
-                        )
-                    })
                     .child(
                         div()
                             .flex()
@@ -952,9 +897,43 @@ impl RootView {
             .into_any_element()
     }
 
+    /// Karşılama ekranı yalnızca hiç bağlantı ve sekme yokken (ilk açılış) görünür;
+    /// o sırada kenar çubuğu gizlenir.
+    fn showing_welcome(&self, cx: &App) -> bool {
+        self.tabs.is_empty() && self.sidebar.read(cx).connections().is_empty()
+    }
+
     fn render_active_tab(&self, cx: &Context<Self>) -> AnyElement {
         let Some(tab) = self.active_tab.and_then(|ix| self.tabs.get(ix)) else {
-            return self.render_welcome(cx);
+            if self.showing_welcome(cx) {
+                return self.render_welcome(cx);
+            }
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    svg()
+                        .path(assets::icon::TABLE)
+                        .size(px(36.))
+                        .text_color(theme::line_strong()),
+                )
+                .child(
+                    div()
+                        .text_color(theme::text_muted())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Bir tablo açın"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_faint())
+                        .child("Soldaki ağaçta bir bağlantıyı açıp tablosuna tıklayın."),
+                )
+                .into_any_element();
         };
         match &tab.kind {
             TabKind::Query(query) => div()
@@ -1051,7 +1030,7 @@ impl Render for RootView {
                     // Bir kaydırma kabının üstündeki her flex_1 ata `overflow_hidden` olmalı;
                     // yoksa içerik kendi boyutu kadar büyür ve hiçbir şey kaymaz.
                     .overflow_hidden()
-                    .when(self.sidebar_visible, |row| {
+                    .when(self.sidebar_visible && !self.showing_welcome(cx), |row| {
                         row.child(
                             div()
                                 .w(px(self.sidebar_width))
