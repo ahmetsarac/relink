@@ -63,6 +63,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   sorgu editöre gelir. Açık sekmeler (SQL metniyle), görünen sekme, kenar çubuğu ve pencere
   boyutu iki saniyede bir ve çıkışta `session.json`'a kaydedilir, açılışta geri gelir.
   Bağlantıların kalıcı kimliği (`uid`) var; ad değişse de geçmiş ve sekmeler bağlı kalır.
+- **SSH tüneli (Postgres, MySQL):** bağlantı formunda "SSH tüneli üzerinden bağlan".
+  Tüneli sistemdeki `ssh` açar (`-N -L`), bu yüzden `~/.ssh/config` takma adları,
+  `ProxyJump`, ssh-agent ve anahtarlar çalışır. Tünel bağlantıyla yaşar: bağlantı kapanınca
+  `ssh` da kapanır; koparsa havuz tüneli de yeniden açar. Sorgu iptali tünelden geçer.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -80,11 +84,10 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-2. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-3. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
+1. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+2. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
    planda gelir; çizim zaten virtualize, sınır bellek ve ağ için).
-4. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+3. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
@@ -115,6 +118,8 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 
 ## Bilinen sorunlar
 
+- SSH tünelinde şifreyle giriş yok (anahtar / agent gerekir). Tünel üzerinden "Doğrula"
+  SSL modu, sertifika 127.0.0.1 için olmadığından başarısız olur.
 - Tablo sekmesi yüklenirken henüz "Durdur" yok (yalnızca SQL sekmesinde var).
 - MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.
 - MySQL, `UPDATE` sonrasında "eşleşen" değil "gerçekten değişen" satır sayısını bildirir:

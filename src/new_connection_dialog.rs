@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
-use crate::connection::{ConnectionConfig, DbKind, SslMode};
+use crate::connection::{ConnectionConfig, DbKind, SshTunnel, SslMode};
 use crate::db::{self, QueryOutcome};
 use crate::secrets;
 use crate::text_input::TextInput;
@@ -51,6 +51,12 @@ pub struct NewConnectionDialog {
     test: TestState,
     test_task: Option<Task<()>>,
     ssl_mode: SslMode,
+    // SSH tüneli (isteğe bağlı)
+    ssh_enabled: bool,
+    ssh_host_input: Entity<TextInput>,
+    ssh_port_input: Entity<TextInput>,
+    ssh_user_input: Entity<TextInput>,
+    ssh_key_input: Entity<TextInput>,
 }
 
 impl EventEmitter<DialogEvent> for NewConnectionDialog {}
@@ -89,6 +95,7 @@ impl NewConnectionDialog {
             _ => text(&config.database, "postgres"),
         };
         let user = text(&config.user, "postgres");
+        let ssh = config.ssh.clone().unwrap_or_default();
         let password_hint = if config.secret_id.is_some() {
             "Kayıtlı şifre korunur"
         } else {
@@ -121,7 +128,50 @@ impl NewConnectionDialog {
             test: TestState::Idle,
             test_task: None,
             ssl_mode: config.ssl_mode,
+            ssh_enabled: config.ssh.is_some(),
+            ssh_host_input: cx.new(|cx| {
+                TextInput::new("bastion.ornek.com ya da ~/.ssh/config adı", cx)
+                    .with_text(ssh.host.clone())
+            }),
+            ssh_port_input: cx.new(|cx| {
+                TextInput::new("22", cx)
+                    .with_text(ssh.port.map(|p| p.to_string()).unwrap_or_default())
+            }),
+            ssh_user_input: cx.new(|cx| {
+                TextInput::new("Boşsa ~/.ssh/config", cx)
+                    .with_text(ssh.user.clone().unwrap_or_default())
+            }),
+            ssh_key_input: cx.new(|cx| {
+                TextInput::new("Boşsa ssh-agent", cx)
+                    .with_text(ssh.key_path.clone().unwrap_or_default())
+            }),
         }
+    }
+
+    /// Formdaki SSH ayarları; kapalıysa `None`.
+    fn read_ssh(&self, cx: &Context<Self>) -> Result<Option<SshTunnel>, String> {
+        if !self.ssh_enabled {
+            return Ok(None);
+        }
+        let read = |input: &Entity<TextInput>| input.read(cx).text().trim().to_string();
+        let host = read(&self.ssh_host_input);
+        if host.is_empty() {
+            return Err("SSH sunucusu boş olamaz (ya da SSH tünelini kapatın).".into());
+        }
+        let port = match read(&self.ssh_port_input) {
+            text if text.is_empty() => None,
+            text => Some(
+                text.parse::<u16>()
+                    .map_err(|_| "SSH portu 1 ile 65535 arasında bir sayı olmalı.".to_string())?,
+            ),
+        };
+        let optional = |text: String| (!text.is_empty()).then_some(text);
+        Ok(Some(SshTunnel {
+            host,
+            port,
+            user: optional(read(&self.ssh_user_input)),
+            key_path: optional(read(&self.ssh_key_input)),
+        }))
     }
 
     /// Tür seçilince sunucu alanlarına o türün alışılmış değerlerini koyar
@@ -200,6 +250,7 @@ impl NewConnectionDialog {
                         database: (!database.is_empty()).then_some(database),
                         user: Some(user),
                         ssl_mode: self.ssl_mode,
+                        ssh: self.read_ssh(cx)?,
                         ..Default::default()
                     },
                     // Şifrenin başındaki/sonundaki boşluklar şifrenin parçası olabilir: kırpma.
@@ -462,7 +513,82 @@ impl NewConnectionDialog {
                     .child(field("Kullanıcı", self.user_input.clone()).flex_1())
                     .child(field("Şifre", self.password_input.clone()).flex_1()),
             )
+            .child(self.render_ssh(cx))
             .into_any_element()
+    }
+
+    /// "SSH tüneli" anahtarı ve açıkken alanları.
+    fn render_ssh(&self, cx: &Context<Self>) -> impl IntoElement {
+        let enabled = self.ssh_enabled;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .id("ssh-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ssh_enabled = !this.ssh_enabled;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if enabled {
+                                theme::accent()
+                            } else {
+                                theme::line_strong()
+                            })
+                            .when(enabled, |check| check.bg(theme::accent()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_on_accent())
+                            .when(enabled, |check| check.child("✓")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child("SSH tüneli üzerinden bağlan"),
+                    ),
+            )
+            .when(enabled, |section| {
+                section
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(field("SSH sunucusu", self.ssh_host_input.clone()).flex_1())
+                            .child(field("Port", self.ssh_port_input.clone()).w(px(90.))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(field("SSH kullanıcısı", self.ssh_user_input.clone()).flex_1())
+                            .child(field("Anahtar dosyası", self.ssh_key_input.clone()).flex_1()),
+                    )
+                    .child(div().text_xs().text_color(theme::text_faint()).child(
+                        "Sistemdeki ssh kullanılır: ~/.ssh/config, ssh-agent ve anahtarlar \
+                                 geçerlidir. Şifreyle SSH girişi desteklenmez. Yukarıdaki sunucu \
+                                 adresi, SSH sunucusunun gördüğü addır (örn. db.internal).",
+                    ))
+            })
     }
 
     fn render_kind_choice(&self, cx: &Context<Self>) -> AnyElement {

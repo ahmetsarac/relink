@@ -111,4 +111,21 @@ pub struct ConnectionConfig {
     /// Şifre dosyaya YAZILMAZ; macOS Keychain'de bu anahtarla saklanır.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<String>,
+    /// Doluysa veritabanına bu SSH sunucusu üzerinden (tünelle) bağlanılır.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshTunnel>,
+}
+
+/// SSH tüneli ayarları. `host` bir `~/.ssh/config` takma adı da olabilir; o zaman diğer
+/// alanlar boş bırakılabilir.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Özel anahtar dosyası; boşsa ssh-agent / `~/.ssh/config` kullanılır.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
 }

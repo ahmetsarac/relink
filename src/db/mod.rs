@@ -2,6 +2,7 @@ pub mod mysql;
 pub mod pool;
 pub mod postgres;
 pub mod sqlite;
+pub mod tunnel;
 
 use std::fmt::Display;
 use std::sync::Arc;
@@ -321,6 +322,22 @@ pub fn connect_with_password(
     config: &ConnectionConfig,
     password: Option<&str>,
 ) -> Result<Box<dyn DbDriver>, DbError> {
+    // SSH tüneli: önce tüneli aç, sonra sürücüyü tünelin yerel ucuna bağla.
+    if let (Some(ssh), DbKind::Postgres | DbKind::MySql) = (&config.ssh, &config.kind) {
+        let default_port = if config.kind == DbKind::MySql {
+            3306
+        } else {
+            5432
+        };
+        let target_host = config.host.clone().unwrap_or_else(|| "localhost".into());
+        let tunnel = tunnel::Tunnel::open(ssh, &target_host, config.port.unwrap_or(default_port))?;
+        let mut local = config.clone();
+        local.ssh = None;
+        local.host = Some("127.0.0.1".into());
+        local.port = Some(tunnel.local_port);
+        let inner = connect_with_password(&local, password)?;
+        return Ok(Box::new(tunnel::TunneledDriver { inner, tunnel }));
+    }
     match config.kind {
         DbKind::Sqlite => {
             let path = config
