@@ -19,31 +19,68 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
+use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription,
-    UniformListScrollHandle, Window, actions, canvas, div, point, px, uniform_list,
+    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, actions, anchored, canvas, deferred, div, point, px,
+    uniform_list,
 };
 
 use crate::db::{QueryResult, RowChange, Value};
+use crate::export::{self, Cell, Format};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
-actions!(data_grid, [CopyCell, EditCell, OpenValueEditor]);
+actions!(
+    data_grid,
+    [
+        CopyCell,
+        CopyWithHeaders,
+        EditCell,
+        OpenValueEditor,
+        MoveUp,
+        MoveDown,
+        MoveLeft,
+        MoveRight,
+        ExtendUp,
+        ExtendDown,
+        ExtendLeft,
+        ExtendRight,
+        FirstRow,
+        LastRow,
+        SelectAllCells,
+        CloseMenu,
+    ]
+);
 
 const CONTEXT: &str = "DataGrid";
 
 /// Uygulama açılırken bir kez çağrılır.
 pub fn bind_keys(cx: &mut App) {
+    let c = Some(CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("cmd-c", CopyCell, Some(CONTEXT)),
-        KeyBinding::new("enter", EditCell, Some(CONTEXT)),
-        KeyBinding::new("shift-enter", OpenValueEditor, Some(CONTEXT)),
+        KeyBinding::new("cmd-c", CopyCell, c),
+        KeyBinding::new("cmd-shift-c", CopyWithHeaders, c),
+        KeyBinding::new("enter", EditCell, c),
+        KeyBinding::new("shift-enter", OpenValueEditor, c),
+        KeyBinding::new("up", MoveUp, c),
+        KeyBinding::new("down", MoveDown, c),
+        KeyBinding::new("left", MoveLeft, c),
+        KeyBinding::new("right", MoveRight, c),
+        KeyBinding::new("shift-up", ExtendUp, c),
+        KeyBinding::new("shift-down", ExtendDown, c),
+        KeyBinding::new("shift-left", ExtendLeft, c),
+        KeyBinding::new("shift-right", ExtendRight, c),
+        KeyBinding::new("cmd-up", FirstRow, c),
+        KeyBinding::new("cmd-down", LastRow, c),
+        KeyBinding::new("cmd-a", SelectAllCells, c),
+        KeyBinding::new("escape", CloseMenu, c),
     ]);
 }
 
@@ -97,8 +134,19 @@ pub struct DataGrid {
     /// Sonuç bir sınırda kesildi mi (alt bilgide gösterilir).
     truncated: bool,
     column_widths: Vec<f32>,
-    /// Seçili hücre: (satır, sütun).
+    /// Etkin (imleçteki) hücre: (satır, sütun).
     selected: Option<(usize, usize)>,
+    /// Seçimin öbür köşesi: seçim, `anchor` ile `selected` arasındaki dikdörtgendir.
+    /// ⇧ ile tıklayınca / oklarla genişletince sabit kalır.
+    anchor: Option<(usize, usize)>,
+    /// Sağ tık menüsü (açıksa konumu).
+    context_menu: Option<Point<Pixels>>,
+    /// Alt bilgide kısa bir mesaj ("3 satır kopyalandı").
+    notice: Option<String>,
+    /// INSERT ve dosya adı için tablo adı ve sütun adlarının tırnak karakteri.
+    export_table: String,
+    export_quote: char,
+    export_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     /// Dikey kaydırma: uniform_list'in kendi tutamacı.
     rows_scroll: UniformListScrollHandle,
@@ -147,6 +195,12 @@ impl DataGrid {
             truncated,
             column_widths,
             selected: None,
+            anchor: None,
+            context_menu: None,
+            notice: None,
+            export_table: "sonuc".into(),
+            export_quote: '"',
+            export_task: None,
             focus_handle: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
             columns_scroll: ScrollHandle::new(),
@@ -185,6 +239,13 @@ impl DataGrid {
     /// Hücre düzenlemeyi açar (tablo sekmesi, birincil anahtar varsa).
     pub fn editable(mut self, editable: bool) -> Self {
         self.editable = editable;
+        self
+    }
+
+    /// Dışa aktarırken kullanılacak tablo adı (`INSERT INTO ...`, dosya adı) ve tırnak.
+    pub fn with_export_target(mut self, table: impl Into<String>, quote: char) -> Self {
+        self.export_table = table.into();
+        self.export_quote = quote;
         self
     }
 
@@ -323,12 +384,17 @@ impl DataGrid {
         cx.notify();
     }
 
-    /// Seçili hücreyi NULL yapar.
+    /// Seçili hücreleri NULL yapar.
     pub fn set_selected_null(&mut self, cx: &mut Context<Self>) {
         self.commit_edit(cx);
-        if let Some((row, column)) = self.selected {
+        let Some((rows, columns)) = self.selection() else {
+            return;
+        };
+        for row in rows {
             if self.editable && !self.deleted.contains(&row) {
-                self.set_cell(row, column, None, cx);
+                for column in columns.clone() {
+                    self.set_cell(row, column, None, cx);
+                }
             }
         }
     }
@@ -346,21 +412,37 @@ impl DataGrid {
         cx.notify();
     }
 
-    /// Seçili satırı silinecek olarak işaretler (tekrar basınca işareti kaldırır).
-    /// Henüz kaydedilmemiş yeni bir satırsa doğrudan çıkarır.
+    /// Seçili satırları silinecek olarak işaretler (hepsi işaretliyse işareti kaldırır).
+    /// Henüz kaydedilmemiş yeni satırlar doğrudan çıkarılır.
     pub fn toggle_delete_selected(&mut self, cx: &mut Context<Self>) {
         self.commit_edit(cx);
-        let Some((row, _)) = self.selected else {
+        let Some((rows, _)) = self.selection() else {
             return;
         };
+        if !self.editable {
+            return;
+        }
         let base = self.base_rows();
-        if row >= base {
+        let existing: Vec<usize> = rows.clone().filter(|row| *row < base).collect();
+        let all_marked =
+            !existing.is_empty() && existing.iter().all(|row| self.deleted.contains(row));
+        for row in existing {
+            if all_marked {
+                self.deleted.remove(&row);
+            } else {
+                self.deleted.insert(row);
+            }
+        }
+        // Yeni satırlar: sondan başa çıkar ki sıralar kaymasın.
+        let new_rows: Vec<usize> = rows.filter(|row| *row >= base).collect();
+        for row in new_rows.iter().rev() {
             if row - base < self.inserted.len() {
                 self.inserted.remove(row - base);
-                self.selected = None;
             }
-        } else if !self.deleted.remove(&row) {
-            self.deleted.insert(row);
+        }
+        if !new_rows.is_empty() {
+            self.selected = None;
+            self.anchor = None;
         }
         cx.notify();
     }
@@ -521,17 +603,387 @@ impl DataGrid {
 
     // ---- Eylemler ----
 
-    fn copy_cell(&mut self, _: &CopyCell, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((row, column)) = self.selected else {
+    // ---- Seçim ----
+
+    /// Seçili dikdörtgen: (satırlar, sütunlar).
+    pub fn selection(&self) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
+        let (row, column) = self.selected?;
+        let (anchor_row, anchor_column) = self.anchor.unwrap_or((row, column));
+        Some((
+            row.min(anchor_row)..=row.max(anchor_row),
+            column.min(anchor_column)..=column.max(anchor_column),
+        ))
+    }
+
+    fn in_selection(&self, row: usize, column: usize) -> bool {
+        self.selection()
+            .is_some_and(|(rows, columns)| rows.contains(&row) && columns.contains(&column))
+    }
+
+    /// Hücreyi etkin yapar; `extend`: seçimi oraya kadar genişlet (⇧).
+    fn select(&mut self, row: usize, column: usize, extend: bool, cx: &mut Context<Self>) {
+        let rows = self.total_rows();
+        let columns = self.result.columns.len();
+        if rows == 0 || columns == 0 {
             return;
+        }
+        let cell = (row.min(rows - 1), column.min(columns - 1));
+        if !extend || self.selected.is_none() {
+            self.anchor = Some(cell);
+        } else if self.anchor.is_none() {
+            self.anchor = self.selected;
+        }
+        self.selected = Some(cell);
+        self.notice = None;
+        self.rows_scroll
+            .scroll_to_item(cell.0, ScrollStrategy::Nearest);
+        self.reveal_column(cell.1);
+        cx.notify();
+    }
+
+    /// Sütun görünen alanın dışındaysa yatayda kaydırır.
+    fn reveal_column(&self, column: usize) {
+        let viewport = self.columns_scroll.bounds().size.width - px(SCROLLBAR_SIZE);
+        if viewport <= px(0.) {
+            return;
+        }
+        let left = px(ROW_NUMBER_WIDTH + self.column_widths[..column].iter().sum::<f32>());
+        let right = left + px(self.column_widths[column]);
+        let mut offset = self.columns_scroll.offset();
+        let start = -offset.x;
+        if right > start + viewport {
+            offset.x = -(right - viewport);
+        } else if left - px(ROW_NUMBER_WIDTH) < start {
+            offset.x = -(left - px(ROW_NUMBER_WIDTH)).max(px(0.));
+        } else {
+            return;
+        }
+        self.columns_scroll.set_offset(offset);
+    }
+
+    fn step(
+        &mut self,
+        rows: isize,
+        columns: isize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_some() {
+            self.commit_edit(cx);
+            self.focus_handle.focus(window, cx);
+        }
+        let (row, column) = self.selected.unwrap_or((0, 0));
+        let row = (row as isize + rows).max(0) as usize;
+        let column = (column as isize + columns).max(0) as usize;
+        self.select(row, column, extend, cx);
+    }
+
+    fn move_up(&mut self, _: &MoveUp, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(-1, 0, false, w, cx)
+    }
+    fn move_down(&mut self, _: &MoveDown, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(1, 0, false, w, cx)
+    }
+    fn move_left(&mut self, _: &MoveLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(0, -1, false, w, cx)
+    }
+    fn move_right(&mut self, _: &MoveRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(0, 1, false, w, cx)
+    }
+    fn extend_up(&mut self, _: &ExtendUp, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(-1, 0, true, w, cx)
+    }
+    fn extend_down(&mut self, _: &ExtendDown, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(1, 0, true, w, cx)
+    }
+    fn extend_left(&mut self, _: &ExtendLeft, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(0, -1, true, w, cx)
+    }
+    fn extend_right(&mut self, _: &ExtendRight, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(0, 1, true, w, cx)
+    }
+    fn first_row(&mut self, _: &FirstRow, _: &mut Window, cx: &mut Context<Self>) {
+        let column = self.selected.map(|(_, c)| c).unwrap_or(0);
+        self.select(0, column, false, cx);
+    }
+    fn last_row(&mut self, _: &LastRow, _: &mut Window, cx: &mut Context<Self>) {
+        let column = self.selected.map(|(_, c)| c).unwrap_or(0);
+        self.select(usize::MAX, column, false, cx);
+    }
+    fn select_all_cells(&mut self, _: &SelectAllCells, _: &mut Window, cx: &mut Context<Self>) {
+        if self.total_rows() == 0 {
+            return;
+        }
+        self.anchor = Some((0, 0));
+        self.selected = Some((
+            self.total_rows() - 1,
+            self.result.columns.len().saturating_sub(1),
+        ));
+        self.notice = None;
+        cx.notify();
+    }
+
+    // ---- Kopyalama ve dışa aktarma ----
+
+    /// Hücrenin dışa aktarılacak hali (bekleyen değişiklik varsa o).
+    fn export_cell(&self, row: usize, column: usize) -> Cell {
+        match self.shown(row, column) {
+            Shown::Original(Value::Null) | Shown::Changed(None) | Shown::Default => Cell::Null,
+            Shown::Original(Value::Integer(n)) => Cell::Number(n.to_string()),
+            Shown::Original(Value::Real(n)) => Cell::Number(n.to_string()),
+            Shown::Original(Value::Numeric(n)) => Cell::Number(n.clone()),
+            Shown::Original(Value::Text(text)) => Cell::Text(text.clone()),
+            Shown::Original(Value::Blob(bytes)) => Cell::Bytes(bytes.clone()),
+            Shown::Changed(Some(text)) => Cell::Text(text.to_string()),
+        }
+    }
+
+    /// Seçimdeki (ya da `all` ise tüm) satırlar ve sütunlar.
+    fn export_data(&self, all: bool) -> (Vec<String>, Vec<Vec<Cell>>) {
+        let full = (
+            0..=self.total_rows().saturating_sub(1),
+            0..=self.result.columns.len().saturating_sub(1),
+        );
+        let (rows, columns) = if all {
+            full
+        } else {
+            self.selection().unwrap_or(full)
         };
-        // NULL kopyalanınca boş metin olsun, "NULL" yazısı değil.
-        let text = match self.shown(row, column) {
-            Shown::Original(Value::Null) | Shown::Changed(None) | Shown::Default => String::new(),
-            Shown::Original(value) => value.to_string(),
-            Shown::Changed(Some(text)) => text.to_string(),
-        };
+        if self.total_rows() == 0 {
+            return (self.result.columns.clone(), Vec::new());
+        }
+        let names = columns
+            .clone()
+            .map(|c| self.result.columns[c].clone())
+            .collect();
+        let data = rows
+            .map(|row| {
+                columns
+                    .clone()
+                    .map(|column| self.export_cell(row, column))
+                    .collect()
+            })
+            .collect();
+        (names, data)
+    }
+
+    fn table_ref(&self) -> String {
+        let q = self.export_quote;
+        self.export_table
+            .split('.')
+            .map(|part| format!("{q}{}{q}", part.replace(q, &format!("{q}{q}"))))
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// Seçimi panoya yazar.
+    pub fn copy_selection(&mut self, format: Format, headers: bool, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let (columns, rows) = self.export_data(false);
+        if rows.is_empty() {
+            return;
+        }
+        let text = export::render(
+            format,
+            &columns,
+            &rows,
+            &self.table_ref(),
+            self.export_quote,
+            headers,
+        );
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let cells = rows.len() * columns.len();
+        self.notice = Some(if cells == 1 {
+            "Kopyalandı".to_string()
+        } else {
+            format!("{} satır kopyalandı ({})", rows.len(), format.label())
+        });
+        cx.notify();
+    }
+
+    fn copy_cell(&mut self, _: &CopyCell, _window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(Format::Tsv, false, cx);
+    }
+
+    fn copy_with_headers(&mut self, _: &CopyWithHeaders, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(Format::Tsv, true, cx);
+    }
+
+    /// Tüm sonucu dosyaya yazar: önce macOS'un "Kaydet" penceresi açılır.
+    pub fn export_to_file(&mut self, format: Format, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let (columns, rows) = self.export_data(true);
+        let text = export::render(
+            format,
+            &columns,
+            &rows,
+            &self.table_ref(),
+            self.export_quote,
+            true,
+        );
+        let count = rows.len();
+        let directory = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Downloads"))
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let name = format!(
+            "{}.{}",
+            self.export_table.rsplit('.').next().unwrap_or("sonuc"),
+            format.extension()
+        );
+        let receiver = cx.prompt_for_new_path(&directory, Some(&name));
+        self.export_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            let written = cx
+                .background_spawn(async move { std::fs::write(&path, text).map(|_| path) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.notice = Some(match written {
+                    Ok(path) => format!("{count} satır kaydedildi: {}", path.display()),
+                    Err(error) => format!("Kaydedilemedi: {error}"),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn close_menu(&mut self, _: &CloseMenu, _: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn render_context_menu(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let position = self.context_menu?;
+        let editable = self.editable;
+        type Handler = Box<dyn Fn(&mut DataGrid, &mut Window, &mut Context<DataGrid>)>;
+        let mut entries: Vec<Option<(&'static str, &'static str, Handler)>> = vec![
+            Some((
+                "Kopyala",
+                "⌘C",
+                Box::new(|g, _, cx| g.copy_selection(Format::Tsv, false, cx)),
+            )),
+            Some((
+                "Başlıklarla kopyala",
+                "⇧⌘C",
+                Box::new(|g, _, cx| g.copy_selection(Format::Tsv, true, cx)),
+            )),
+            Some((
+                "CSV olarak kopyala",
+                "",
+                Box::new(|g, _, cx| g.copy_selection(Format::Csv, true, cx)),
+            )),
+            Some((
+                "JSON olarak kopyala",
+                "",
+                Box::new(|g, _, cx| g.copy_selection(Format::Json, true, cx)),
+            )),
+            Some((
+                "Markdown olarak kopyala",
+                "",
+                Box::new(|g, _, cx| g.copy_selection(Format::Markdown, true, cx)),
+            )),
+            Some((
+                "INSERT olarak kopyala",
+                "",
+                Box::new(|g, _, cx| g.copy_selection(Format::Insert, true, cx)),
+            )),
+            None,
+            Some((
+                "Tümünü CSV dosyasına kaydet…",
+                "",
+                Box::new(|g, _, cx| g.export_to_file(Format::Csv, cx)),
+            )),
+            Some((
+                "Tümünü JSON dosyasına kaydet…",
+                "",
+                Box::new(|g, _, cx| g.export_to_file(Format::Json, cx)),
+            )),
+            Some((
+                "Tümünü SQL dosyasına kaydet…",
+                "",
+                Box::new(|g, _, cx| g.export_to_file(Format::Insert, cx)),
+            )),
+            None,
+            Some((
+                "Düzenleyicide aç",
+                "⇧↵",
+                Box::new(|g, w, cx| g.open_value_editor(&OpenValueEditor, w, cx)),
+            )),
+        ];
+        if editable {
+            entries.push(Some((
+                "NULL yap",
+                "",
+                Box::new(|g, _, cx| g.set_selected_null(cx)),
+            )));
+            entries.push(Some((
+                "Satırı sil / geri al",
+                "",
+                Box::new(|g, _, cx| g.toggle_delete_selected(cx)),
+            )));
+        }
+        let items = entries
+            .into_iter()
+            .enumerate()
+            .map(|(ix, entry)| match entry {
+                None => div().my_1().h(px(1.)).bg(theme::line()).into_any_element(),
+                Some((label, shortcut, handler)) => div()
+                    .id(("grid-menu", ix))
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            handler(this, window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+                    .child(div().text_color(theme::text_faint()).child(shortcut))
+                    .into_any_element(),
+            });
+        Some(
+            deferred(
+                anchored().position(position).snap_to_window().child(
+                    div()
+                        .id("grid-menu")
+                        .min_w(px(240.))
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::bg_raised())
+                        .shadow_lg()
+                        .text_sm()
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        }))
+                        .children(items),
+                ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     // ---- Sürükleme ----
@@ -715,6 +1167,25 @@ impl DataGrid {
                             } else {
                                 theme::text_faint()
                             })
+                            .cursor_pointer()
+                            // Satır numarasına tıklamak tüm satırı seçer (⇧ ile aralık).
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.commit_edit(cx);
+                                    let last = this.result.columns.len().saturating_sub(1);
+                                    if event.modifiers.shift && this.selected.is_some() {
+                                        let anchor_row = this.anchor.map(|a| a.0).unwrap_or(ix);
+                                        this.anchor = Some((anchor_row, 0));
+                                        this.selected = Some((ix, last));
+                                    } else {
+                                        this.anchor = Some((ix, 0));
+                                        this.selected = Some((ix, last));
+                                    }
+                                    this.notice = None;
+                                    cx.notify();
+                                }),
+                            )
                             .child(marker),
                     )
                     .children(
@@ -765,6 +1236,7 @@ impl DataGrid {
             Shown::Default => ("DEFAULT".to_string(), true, false, false),
         };
         let is_selected = self.selected == Some((row, column));
+        let in_range = !is_selected && self.in_selection(row, column);
         cell(width)
             .h_full()
             .flex()
@@ -772,9 +1244,10 @@ impl DataGrid {
             // Sayılar sağa yaslanır: basamaklar alt alta gelir.
             .when(is_number, |cell| cell.justify_end())
             .when(faint, |cell| cell.text_color(theme::text_faint()).italic())
-            .when(changed && !is_selected, |cell| {
+            .when(changed && !is_selected && !in_range, |cell| {
                 cell.bg(theme::changed_cell())
             })
+            .when(in_range, |cell| cell.bg(theme::selection()))
             .when(is_selected, |cell| {
                 cell.bg(theme::selection())
                     .border_1()
@@ -788,9 +1261,20 @@ impl DataGrid {
                         this.double_click(row, column, window, cx);
                     } else {
                         this.commit_edit(cx);
-                        this.selected = Some((row, column));
-                        cx.notify();
+                        this.select(row, column, event.modifiers.shift, cx);
                     }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    // Seçimin dışına sağ tıklandıysa önce o hücreyi seç.
+                    this.commit_edit(cx);
+                    if !this.in_selection(row, column) {
+                        this.select(row, column, false, cx);
+                    }
+                    this.context_menu = Some(event.position);
+                    cx.notify();
                 }),
             )
             .child(text)
@@ -917,18 +1401,42 @@ impl Render for DataGrid {
         if !self.inserted.is_empty() {
             footer.push_str(&format!(", {} yeni", self.inserted.len()));
         }
-        // Seçili hücrenin yeri: "satır 12, price".
-        let position = self.selected.and_then(|(row, column)| {
-            let name = self.result.columns.get(column)?;
-            Some(format!("satır {}, {name}", row + 1))
+        // Seçili hücrenin yeri ("satır 12, price") ya da seçimin boyutu; varsa son mesaj.
+        let position = self.notice.clone().or_else(|| {
+            let (rows, columns) = self.selection()?;
+            let (row, column) = self.selected?;
+            if rows.start() == rows.end() && columns.start() == columns.end() {
+                let name = self.result.columns.get(column)?;
+                Some(format!("satır {}, {name}", row + 1))
+            } else {
+                Some(format!(
+                    "{} satır × {} sütun seçili",
+                    rows.end() - rows.start() + 1,
+                    columns.end() - columns.start() + 1
+                ))
+            }
         });
 
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::copy_cell))
+            .on_action(cx.listener(Self::copy_with_headers))
             .on_action(cx.listener(Self::edit_cell))
             .on_action(cx.listener(Self::open_value_editor))
+            .on_action(cx.listener(Self::move_up))
+            .on_action(cx.listener(Self::move_down))
+            .on_action(cx.listener(Self::move_left))
+            .on_action(cx.listener(Self::move_right))
+            .on_action(cx.listener(Self::extend_up))
+            .on_action(cx.listener(Self::extend_down))
+            .on_action(cx.listener(Self::extend_left))
+            .on_action(cx.listener(Self::extend_right))
+            .on_action(cx.listener(Self::first_row))
+            .on_action(cx.listener(Self::last_row))
+            .on_action(cx.listener(Self::select_all_cells))
+            .on_action(cx.listener(Self::close_menu))
+            .children(self.render_context_menu(cx))
             .relative()
             .size_full()
             .flex()

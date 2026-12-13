@@ -167,7 +167,10 @@ impl QueryTab {
                 let cancelled = std::mem::take(&mut this.cancel_requested);
                 this.outcome = match result {
                     Ok(QueryOutcome::Rows { result, truncated }) => {
-                        let grid = cx.new(|cx| DataGrid::new(result, truncated, cx));
+                        let quote = this.config.kind.quote_char();
+                        let grid = cx.new(|cx| {
+                            DataGrid::new(result, truncated, cx).with_export_target("sonuc", quote)
+                        });
                         this.grid_subscription =
                             Some(cx.subscribe(&grid, |this, grid, event, cx| {
                                 if let DataGridEvent::ValueEditorRequested { row, column } = event {

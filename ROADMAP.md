@@ -49,6 +49,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   sütunları. Takma adları tanır (`FROM orders o` → `o.`), `şema.` yazınca o şemanın
   tabloları. ↑↓ seç, ↵/⇥ ekle, Esc kapat, ⌃Space elle aç. Gerekirse adı tırnaklar.
   Adlar sekme açılınca bir kez yüklenir, CREATE/ALTER/DROP sonrası tazelenir.
+- **Seçim, kopyalama, dışa aktarma:** grid'de oklarla gezinme, ⇧+ok / ⇧+tık ile aralık,
+  satır numarasıyla tüm satır, ⌘A. ⌘C seçimi TSV olarak (tablolama programlarına
+  yapıştırılır), ⇧⌘C başlıklarla kopyalar. Sağ tık menüsü: CSV / JSON / Markdown / SQL
+  INSERT olarak kopyala, tüm sonucu CSV / JSON / SQL dosyasına kaydet, NULL yap, sil.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -66,14 +70,13 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
-   CSV / JSON / `INSERT` olarak kopyalamak veya dosyaya yazmak.
-2. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
-3. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-4. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-5. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-6. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
-7. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+1. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
+2. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
+3. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+4. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+5. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
+   planda gelir; çizim zaten virtualize, sınır bellek ve ağ için).
+6. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;

@@ -9,6 +9,16 @@ pub enum DbKind {
     Sqlite,
 }
 
+impl DbKind {
+    /// Ad (tablo, sütun) tırnağı: MySQL ters tırnak, diğerleri çift tırnak.
+    pub fn quote_char(&self) -> char {
+        match self {
+            DbKind::MySql => '`',
+            DbKind::Sqlite | DbKind::Postgres => '"',
+        }
+    }
+}
+
 impl std::fmt::Display for DbKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {

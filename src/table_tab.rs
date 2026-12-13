@@ -216,10 +216,18 @@ impl TableTab {
                         let widths = previous
                             .filter(|(names, _)| *names == result.columns)
                             .map(|(_, widths)| widths);
+                        // Varsayılan şemada yalnızca tablo adı, diğerlerinde `şema.tablo`.
+                        let export_name = if matches!(this.schema.as_str(), "public" | "main") {
+                            this.table.clone()
+                        } else {
+                            format!("{}.{}", this.schema, this.table)
+                        };
+                        let quote = this.config.kind.quote_char();
                         let grid = cx.new(|cx| {
                             let grid = DataGrid::new(result, truncated, cx)
                                 .sortable(sorted_column)
-                                .editable(editable);
+                                .editable(editable)
+                                .with_export_target(export_name, quote);
                             match widths {
                                 Some(widths) => grid.with_column_widths(widths),
                                 None => grid,

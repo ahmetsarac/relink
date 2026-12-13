@@ -5,6 +5,7 @@ mod completion;
 mod connection;
 mod data_grid;
 mod db;
+mod export;
 mod new_connection_dialog;
 mod query_tab;
 mod secrets;
