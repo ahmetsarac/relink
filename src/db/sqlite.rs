@@ -32,6 +32,31 @@ impl DbDriver for SqliteDriver {
         Some(Arc::new(SqliteCanceler(self.conn.get_interrupt_handle())))
     }
 
+    fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
+        // Her tablo için `pragma_table_info` tablo-değerli fonksiyonuyla sütunlar, tek sorguda.
+        let mut rows = Vec::new();
+        for schema in self.list_schemas()? {
+            let quoted = super::quote_identifier(&schema);
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT m.name, p.name FROM {quoted}.sqlite_master m \
+                 JOIN pragma_table_info(m.name, ?1) p \
+                 WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+                 ORDER BY m.name, p.cid"
+            ))?;
+            let found = stmt.query_map([&schema], |row| {
+                Ok((
+                    schema.clone(),
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                ))
+            })?;
+            for row in found {
+                rows.push(row?);
+            }
+        }
+        Ok(rows)
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // `main`: açılan dosya; ATTACH edilen veritabanları da burada görünür.
         // `temp` geçici nesneler içindir, ağaçta göstermiyoruz.

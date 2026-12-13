@@ -44,6 +44,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   geçen süre canlı sayılır. Postgres'te iptal isteği (TLS dahil), MySQL'de ikinci bir
   bağlantıdan `KILL QUERY`, SQLite'ta interrupt. Bağlantı açık kalır, hemen yeniden
   kullanılabilir.
+- **Otomatik tamamlama (SQL editörü):** yazarken anahtar sözcük, tablo, sütun ve şema
+  önerir. `FROM`/`JOIN` sonrasında önce tablolar; başka yerde önce ifadedeki tabloların
+  sütunları. Takma adları tanır (`FROM orders o` → `o.`), `şema.` yazınca o şemanın
+  tabloları. ↑↓ seç, ↵/⇥ ekle, Esc kapat, ⌃Space elle aç. Gerekirse adı tırnaklar.
+  Adlar sekme açılınca bir kez yüklenir, CREATE/ALTER/DROP sonrası tazelenir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -61,17 +66,18 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] **Otomatik tamamlama:** anahtar sözcükler, tablo ve sütun adları.
-2. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
+1. [ ] **Kopyalama ve dışa aktarma:** çoklu hücre/satır seçimi; seçimi ya da sonucu
    CSV / JSON / `INSERT` olarak kopyalamak veya dosyaya yazmak.
-3. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
-4. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
-5. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
-6. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-7. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
-8. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+2. [ ] **Menü çubuğu ve kısayollar:** ⌘T yeni sorgu, ⌘W sekme kapat, ⌘R yenile...
+3. [ ] **Sorgu geçmişi**, ve editördeki metnin uygulama kapanınca kaybolmaması.
+4. [ ] **SSH tüneli:** uzak sunuculara bastion üzerinden bağlanmak.
+5. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
+6. [ ] 10.000 satırdan sonrasını **sayfa sayfa yüklemek**.
+7. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
+- [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
+  bir tablonun sütunlarını tek seferde `*` yerine yazmak.
 - [ ] Düzenlemede: tarih seçici, birden çok satırı birlikte silmek, sekme kapanırken
   kaydedilmemiş değişiklik uyarısı; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] **İşlem (transaction) kontrolü:** otomatik commit'i kapatma, commit / rollback.

@@ -1,6 +1,7 @@
 mod app_info;
 mod assets;
 mod code_editor;
+mod completion;
 mod connection;
 mod data_grid;
 mod db;

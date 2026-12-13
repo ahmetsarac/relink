@@ -141,6 +141,14 @@ impl DbDriver for MySqlDriver {
         }))
     }
 
+    fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
+        Ok(self.conn.query(format!(
+            "SELECT table_schema, table_name, column_name FROM information_schema.columns \
+             WHERE table_schema NOT IN {SYSTEM_SCHEMAS} \
+             ORDER BY table_schema, table_name, ordinal_position"
+        ))?)
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // MySQL'de "şema" = veritabanı. Bağlanılan veritabanı en üstte.
         self.names(

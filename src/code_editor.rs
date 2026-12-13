@@ -8,8 +8,11 @@
 //! `plain()` ile düz metin editörü olur (vurgu yok); tablo hücresindeki uzun değerleri
 //! düzenleyen pencere bunu kullanır. Uzun satırlar yatay kaydırılır.
 
-use gpui::{DispatchPhase, Task};
+use gpui::{DispatchPhase, Task, anchored, deferred};
 use std::cell::Cell;
+use std::sync::Arc;
+
+use crate::completion::{Catalog, Completions, Kind};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,8 @@ actions!(
         Run,
         Undo,
         Redo,
+        CloseCompletions,
+        ShowCompletions,
     ]
 );
 
@@ -85,6 +90,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-enter", Run, c),
         KeyBinding::new("cmd-z", Undo, c),
         KeyBinding::new("cmd-shift-z", Redo, c),
+        KeyBinding::new("escape", CloseCompletions, c),
+        KeyBinding::new("ctrl-space", ShowCompletions, c),
     ]);
 }
 
@@ -133,7 +140,22 @@ pub struct CodeEditor {
     /// En uzun satırın genişliği ve görünen metin alanının genişliği (son çizimden).
     content_width: Cell<f32>,
     visible_width: Cell<f32>,
+    /// Otomatik tamamlama için bağlantının tabloları/sütunları (sorgu sekmesi verir).
+    catalog: Option<Arc<Catalog>>,
+    /// Açık öneri listesi.
+    completions: Option<CompletionMenu>,
 }
+
+/// Editörün altında açılan öneri listesi.
+struct CompletionMenu {
+    list: Completions,
+    selected: usize,
+    /// Görünen pencerenin ilk satırı (liste uzunsa kaydırılır).
+    top: usize,
+}
+
+/// Listede aynı anda görünen öneri sayısı.
+const MENU_ROWS: usize = 8;
 
 /// Metnin ve imlecin bir anlık kopyası.
 #[derive(Clone)]
@@ -188,6 +210,8 @@ impl CodeEditor {
             reveal_x: Cell::new(false),
             content_width: Cell::new(0.),
             visible_width: Cell::new(0.),
+            catalog: None,
+            completions: None,
         }
     }
 
@@ -200,6 +224,78 @@ impl CodeEditor {
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Otomatik tamamlamayı açar (ya da tabloları/sütunları tazeler).
+    pub fn set_catalog(&mut self, catalog: Arc<Catalog>) {
+        self.catalog = Some(catalog);
+    }
+
+    // ---- Otomatik tamamlama ----
+
+    /// İmlecin önüne bakıp listeyi açar, günceller ya da (öneri yoksa) kapatır.
+    fn update_completions(&mut self, forced: bool) {
+        let list = self.catalog.as_ref().and_then(|catalog| {
+            if !self.selected_range.is_empty() || self.marked_range.is_some() {
+                return None;
+            }
+            catalog.complete(&self.content, self.cursor_offset(), forced)
+        });
+        self.completions = list.map(|list| CompletionMenu {
+            list,
+            selected: 0,
+            top: 0,
+        });
+    }
+
+    fn move_completion(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(menu) = &mut self.completions {
+            let len = menu.list.items.len() as isize;
+            menu.selected = (menu.selected as isize + delta).rem_euclid(len) as usize;
+            if menu.selected < menu.top {
+                menu.top = menu.selected;
+            } else if menu.selected >= menu.top + MENU_ROWS {
+                menu.top = menu.selected + 1 - MENU_ROWS;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Seçili öneriyi yarım sözcüğün yerine yazar.
+    fn accept_completion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.completions.take() else {
+            return;
+        };
+        let Some(item) = menu.list.items.get(index) else {
+            return;
+        };
+        let range = menu.list.range.clone();
+        self.record_edit(
+            EditKind::Other,
+            range.start,
+            range.start + item.insert.len(),
+        );
+        self.content.replace_range(range.clone(), &item.insert);
+        let cursor = range.start + item.insert.len();
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn close_completions(&mut self, _: &CloseCompletions, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completions.take().is_some() {
+            cx.notify();
+        } else {
+            // Liste yoksa Esc başkasının (örn. değer düzenleyici penceresini kapatmak).
+            cx.propagate();
+        }
+    }
+
+    fn show_completions(&mut self, _: &ShowCompletions, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_completions(true);
+        cx.notify();
     }
 
     /// Metni baştan koyar (geri alma geçmişi de sıfırlanır).
@@ -276,6 +372,8 @@ impl CodeEditor {
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        // İmleç başka yere gitti: öneriler artık geçersiz.
+        self.completions = None;
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.ensure_cursor_visible();
@@ -408,10 +506,16 @@ impl CodeEditor {
     }
 
     fn up(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completions.is_some() {
+            return self.move_completion(-1, cx);
+        }
         self.move_to(self.vertical_target(-1), cx);
     }
 
     fn down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        if self.completions.is_some() {
+            return self.move_completion(1, cx);
+        }
         self.move_to(self.vertical_target(1), cx);
     }
 
@@ -481,6 +585,9 @@ impl CodeEditor {
 
     /// Enter: yeni satır, bir önceki satırın girintisini koruyarak.
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.completions {
+            return self.accept_completion(menu.selected, window, cx);
+        }
         let (line, _) = self.line_col(self.cursor_offset());
         let indent: String = self.content[self.line_range(line)]
             .chars()
@@ -490,6 +597,9 @@ impl CodeEditor {
     }
 
     fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.completions {
+            return self.accept_completion(menu.selected, window, cx);
+        }
         self.replace_text_in_range(None, INDENT, window, cx);
     }
 
@@ -807,6 +917,18 @@ impl EntityInputHandler for CodeEditor {
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
+        // Ad yazılıyorsa (harf, rakam, `_`, `.`) öneriler açılır/güncellenir; liste açıkken
+        // silmek de günceller. Başka her şey (boşluk, yapıştırma, Enter) listeyi kapatır.
+        let typed = {
+            let mut chars = new_text.chars();
+            matches!((chars.next(), chars.next()), (Some(ch), None)
+                if ch.is_alphanumeric() || ch == '_' || ch == '.')
+        };
+        if typed || (new_text.is_empty() && self.completions.is_some()) {
+            self.update_completions(false);
+        } else {
+            self.completions = None;
+        }
         window.notify_text_input_changed(&self.focus_handle);
         self.ensure_cursor_visible();
         cx.notify();
@@ -909,6 +1031,8 @@ impl Render for CodeEditor {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::close_completions))
+            .on_action(cx.listener(Self::show_completions))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -930,6 +1054,110 @@ impl Render for CodeEditor {
                         editor: cx.entity(),
                     }),
             )
+            .children(self.render_completions(cx))
+    }
+}
+
+impl CodeEditor {
+    /// Öneri listesi: yarım sözcüğün hemen altında, her şeyin üstünde.
+    fn render_completions(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let menu = self.completions.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let (line, col) = self.line_col(menu.list.range.start);
+        let shaped = layout.lines.get(line)?;
+        let position = point(
+            layout.text_origin.x + shaped.x_for_index(col) - px(6.),
+            layout.text_origin.y + px((line + 1) as f32 * LINE_HEIGHT + 2.),
+        );
+        let rows = menu
+            .list
+            .items
+            .iter()
+            .enumerate()
+            .skip(menu.top)
+            .take(MENU_ROWS)
+            .map(|(ix, item)| {
+                let selected = ix == menu.selected;
+                let color = match item.kind {
+                    Kind::Column => theme::text(),
+                    Kind::Table => theme::icon_table(),
+                    Kind::Keyword => theme::syntax_keyword(),
+                    Kind::Schema => theme::icon_schema(),
+                };
+                div()
+                    .id(("completion", ix))
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .rounded_sm()
+                    .when(selected, |row| row.bg(theme::selection()))
+                    .hover(|row| row.bg(theme::hover()))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.accept_completion(ix, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .child(item.kind.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(color)
+                            .child(item.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(140.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .child(item.detail.clone()),
+                    )
+            });
+        let count = menu.list.items.len();
+        Some(
+            deferred(
+                anchored().position(position).snap_to_window().child(
+                    div()
+                        .w(px(340.))
+                        .p_1()
+                        .flex()
+                        .flex_col()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::bg_raised())
+                        .shadow_lg()
+                        .font_family(theme::DATA_FONT)
+                        .text_size(px(12.))
+                        .children(rows)
+                        .when(count > MENU_ROWS, |menu_box| {
+                            menu_box.child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .text_xs()
+                                    .text_color(theme::text_faint())
+                                    .child(format!("{count} öneri   ↑↓ seç   ↵ ekle   esc kapat")),
+                            )
+                        }),
+                ),
+            )
+            .with_priority(1),
+        )
     }
 }
 
@@ -1237,7 +1465,7 @@ enum Token {
     Comment,
 }
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "ADD",
     "ALL",
     "ALTER",

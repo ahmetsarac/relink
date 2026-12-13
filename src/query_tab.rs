@@ -9,7 +9,8 @@ use gpui::{
 
 use crate::assets::icon;
 use crate::code_editor::{CodeEditor, CodeEditorEvent};
-use crate::connection::ConnectionConfig;
+use crate::completion::Catalog;
+use crate::connection::{ConnectionConfig, DbKind};
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
 use crate::db::{QueryOutcome, ROW_LIMIT};
@@ -52,6 +53,7 @@ pub struct QueryTab {
     cancel_task: Option<Task<()>>,
     /// İptal isteği gönderilemediyse sebebi.
     cancel_error: Option<String>,
+    catalog_task: Option<Task<()>>,
     _subscription: Subscription,
     grid_subscription: Option<Subscription>,
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
@@ -76,10 +78,43 @@ impl QueryTab {
             cancel_requested: false,
             cancel_task: None,
             cancel_error: None,
+            catalog_task: None,
             _subscription: subscription,
             grid_subscription: None,
             value_viewer: None,
         }
+        .with_catalog(cx)
+    }
+
+    fn with_catalog(mut self, cx: &mut Context<Self>) -> Self {
+        self.load_catalog(cx);
+        self
+    }
+
+    /// Otomatik tamamlama için tablo ve sütun adlarını arka planda yükleyip editöre verir.
+    /// Hata olursa sessizce geçer: tamamlama yalnızca anahtar sözcüklerle çalışır.
+    fn load_catalog(&mut self, cx: &mut Context<Self>) {
+        let pool = Pool::global(cx);
+        let (connection_id, config) = (self.connection_id, self.config.clone());
+        let (quote, folds_to_lower) = match config.kind {
+            DbKind::Postgres => ('"', true),
+            DbKind::MySql => ('`', false),
+            DbKind::Sqlite => ('"', false),
+        };
+        let editor = self.editor.clone();
+        self.catalog_task = Some(cx.spawn(async move |_this, cx| {
+            let rows = cx
+                .background_spawn(async move {
+                    pool.run(connection_id, &config, |driver| driver.catalog())
+                })
+                .await;
+            let rows = rows.unwrap_or_else(|error| {
+                log::warn!("tamamlama için adlar okunamadı: {error}");
+                Vec::new()
+            });
+            let catalog = std::sync::Arc::new(Catalog::new(rows, quote, folds_to_lower));
+            editor.update(cx, |editor, _| editor.set_catalog(catalog));
+        }));
     }
 
     #[cfg(test)]
@@ -141,7 +176,11 @@ impl QueryTab {
                             }));
                         Outcome::Rows(grid)
                     }
-                    Ok(QueryOutcome::Affected(count)) => Outcome::Affected(count),
+                    Ok(QueryOutcome::Affected(count)) => {
+                        // CREATE / ALTER / DROP olabilir: tamamlama adlarını tazele.
+                        this.load_catalog(cx);
+                        Outcome::Affected(count)
+                    }
                     Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
                     Err(error) => Outcome::Failed(error.to_string()),
                 };

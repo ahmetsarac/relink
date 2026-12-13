@@ -255,6 +255,10 @@ pub trait DbDriver: Send {
         true
     }
 
+    /// Otomatik tamamlama için tüm tabloların (ve görünümlerin) sütunları:
+    /// (şema, tablo, sütun) satırları, tablo tablo ve sütun sırasıyla. Sistem şemaları hariç.
+    fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError>;
+
     /// Bu bağlantıda çalışan sorguyu durdurabilen bir tutamaç. Bağlantı açılınca bir kez
     /// alınır ve havuzda sürücünün yanında saklanır: sorgu çalışırken sürücü kilitli
     /// olduğundan iptal sürücüye dokunmadan çalışmalı.

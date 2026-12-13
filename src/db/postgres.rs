@@ -127,6 +127,22 @@ impl DbDriver for PostgresDriver {
         }))
     }
 
+    fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
+        // information_schema adları `sql_identifier` tipinde gelir; metne çeviriyoruz.
+        let rows = self.client.query(
+            "SELECT table_schema::text, table_name::text, column_name::text \
+             FROM information_schema.columns \
+             WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+               AND table_schema NOT LIKE 'pg\\_%' \
+             ORDER BY table_schema, table_name, ordinal_position",
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect())
+    }
+
     fn list_schemas(&mut self) -> Result<Vec<String>, DbError> {
         // pg_namespace: tüm şemalar. `pg_` ile başlayanlar ve information_schema sistemin.
         // `public` en üstte, gerisi alfabetik.
