@@ -127,7 +127,13 @@ pub enum DataGridEvent {
     /// Hücre büyük düzenleyicide açılmak isteniyor (çift tık uzun/çok satırlı değerde,
     /// ya da ⇧↵). Pencereyi grid'in sahibi açar.
     ValueEditorRequested { row: usize, column: usize },
+    /// Sona yaklaşıldı ve sonuç kesilmişti: grid'in sahibi sonraki partiyi getirsin
+    /// (`offset` = şu anki satır sayısı) ve `append_rows` ile eklesin.
+    LoadMore { offset: usize },
 }
+
+/// Sona bu kadar satır kala sonraki parti istenir.
+const LOAD_MORE_MARGIN: usize = 200;
 
 pub struct DataGrid {
     result: QueryResult,
@@ -147,6 +153,9 @@ pub struct DataGrid {
     export_table: String,
     export_quote: char,
     export_task: Option<Task<()>>,
+    /// Sonraki parti yükleniyor; yükleme hatası.
+    loading_more: bool,
+    load_more_error: Option<String>,
     focus_handle: FocusHandle,
     /// Dikey kaydırma: uniform_list'in kendi tutamacı.
     rows_scroll: UniformListScrollHandle,
@@ -201,6 +210,8 @@ impl DataGrid {
             export_table: "sonuc".into(),
             export_quote: '"',
             export_task: None,
+            loading_more: false,
+            load_more_error: None,
             focus_handle: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
             columns_scroll: ScrollHandle::new(),
@@ -247,6 +258,34 @@ impl DataGrid {
         self.export_table = table.into();
         self.export_quote = quote;
         self
+    }
+
+    /// Sonraki partiyi ekler ("devamını yükle"). `truncated`: hâlâ devamı var mı.
+    pub fn append_rows(&mut self, rows: Vec<Vec<Value>>, truncated: bool, cx: &mut Context<Self>) {
+        self.result.rows.extend(rows);
+        self.truncated = truncated;
+        self.loading_more = false;
+        self.load_more_error = None;
+        cx.notify();
+    }
+
+    pub fn load_more_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.loading_more = false;
+        self.load_more_error = Some(error);
+        cx.notify();
+    }
+
+    /// Görünen satırlar sona yaklaştıysa sonraki partiyi iste (bir seferde bir istek).
+    fn maybe_load_more(&mut self, visible_end: usize, cx: &mut Context<Self>) {
+        if self.truncated
+            && !self.loading_more
+            && self.load_more_error.is_none()
+            && visible_end + LOAD_MORE_MARGIN >= self.base_rows()
+        {
+            self.loading_more = true;
+            let offset = self.base_rows();
+            cx.emit(DataGridEvent::LoadMore { offset });
+        }
     }
 
     /// Sonuçtaki satır sayısı (yeni eklenenler hariç).
@@ -1398,8 +1437,12 @@ impl Render for DataGrid {
         let row_count = self.base_rows();
         let list_rows = self.total_rows();
         let column_count = self.result.columns.len();
-        let mut footer = if self.truncated {
-            format!("İlk {row_count} satır gösteriliyor, {column_count} sütun")
+        let mut footer = if self.loading_more {
+            format!("{row_count} satır, devamı yükleniyor…")
+        } else if let Some(error) = &self.load_more_error {
+            format!("{row_count} satır; devamı yüklenemedi: {error}")
+        } else if self.truncated {
+            format!("{row_count} satır yüklendi, kaydırdıkça devamı gelir · {column_count} sütun")
         } else {
             format!("{row_count} satır, {column_count} sütun")
         };
@@ -1478,6 +1521,7 @@ impl Render for DataGrid {
                                     "data-grid-rows",
                                     list_rows,
                                     cx.processor(|this, range: Range<usize>, _window, cx| {
+                                        this.maybe_load_more(range.end, cx);
                                         this.render_rows(range, cx)
                                     }),
                                 )
@@ -1590,4 +1634,33 @@ fn estimate_column_widths(result: &QueryResult) -> Vec<f32> {
             (chars as f32 * CHAR_WIDTH + 16.).clamp(60., MAX_COLUMN_WIDTH)
         })
         .collect()
+}
+
+/// Sonraki partiyi arka planda getirip grid'e ekler (tablo ve SQL sekmesi ortak).
+pub fn load_more_rows(
+    grid: gpui::Entity<crate::data_grid::DataGrid>,
+    connection_id: usize,
+    config: crate::connection::ConnectionConfig,
+    sql: String,
+    offset: usize,
+    cx: &mut gpui::App,
+) -> gpui::Task<()> {
+    use gpui::AppContext;
+    let pool = crate::db::pool::Pool::global(cx);
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_spawn(async move {
+                pool.run(connection_id, &config, |driver| {
+                    driver.fetch_page(&sql, offset, crate::db::ROW_LIMIT)
+                })
+            })
+            .await;
+        grid.update(cx, |grid, cx| match result {
+            Ok(crate::db::QueryOutcome::Rows { result, truncated }) => {
+                grid.append_rows(result.rows, truncated, cx)
+            }
+            Ok(_) => grid.load_more_failed("sorgu satır döndürmedi".into(), cx),
+            Err(error) => grid.load_more_failed(error.to_string(), cx),
+        });
+    })
 }

@@ -51,6 +51,7 @@ pub struct TableTab {
     /// Kullanıcıya kısa bir bilgi: (mesaj, hata mı).
     notice: Option<(String, bool)>,
     save_task: Option<Task<()>>,
+    more_task: Option<Task<()>>,
     /// Açık büyük değer düzenleyicisi: (pencere, satır, sütun, abonelik).
     value_editor: Option<(Entity<ValueEditor>, usize, usize, Subscription)>,
     /// Düzenleyici kapanınca klavye odağı grid'e dönsün (bir sonraki çizimde).
@@ -99,6 +100,7 @@ impl TableTab {
             key_columns: Vec::new(),
             notice: None,
             save_task: None,
+            more_task: None,
             value_editor: None,
             refocus_grid: false,
         };
@@ -259,6 +261,7 @@ impl TableTab {
                                 DataGridEvent::ValueEditorRequested { row, column } => {
                                     this.open_value_editor(*row, *column, cx)
                                 }
+                                DataGridEvent::LoadMore { offset } => this.load_more(*offset, cx),
                             }),
                             // Grid'de bir şey değişince (bekleyen değişiklik sayısı) araç
                             // çubuğu da yeniden çizilsin.
@@ -276,6 +279,21 @@ impl TableTab {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Grid sona yaklaştı: aynı sorgunun sonraki partisini getir.
+    fn load_more(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let (Some(grid), Some((_, sql))) = (self.grid().cloned(), self.last_run.clone()) else {
+            return;
+        };
+        self.more_task = Some(crate::data_grid::load_more_rows(
+            grid,
+            self.connection_id,
+            self.config.clone(),
+            sql,
+            offset,
+            cx,
+        ));
     }
 
     // ---- Düzenleme ----

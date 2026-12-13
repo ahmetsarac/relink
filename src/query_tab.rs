@@ -66,6 +66,9 @@ pub struct QueryTab {
     /// İptal isteği gönderilemediyse sebebi.
     cancel_error: Option<String>,
     catalog_task: Option<Task<()>>,
+    /// Son çalıştırılan sorgu ("devamını yükle" için) ve o yükleme.
+    last_sql: Option<String>,
+    more_task: Option<Task<()>>,
     /// Açık geçmiş paneli.
     history: Option<HistoryPanel>,
     history_task: Option<Task<()>>,
@@ -98,6 +101,8 @@ impl QueryTab {
             cancel_task: None,
             cancel_error: None,
             catalog_task: None,
+            last_sql: None,
+            more_task: None,
             history: None,
             history_task: None,
             _subscription: subscription,
@@ -194,11 +199,25 @@ impl QueryTab {
                             DataGrid::new(result, truncated, cx).with_export_target("sonuc", quote)
                         });
                         this.grid_subscription =
-                            Some(cx.subscribe(&grid, |this, grid, event, cx| {
-                                if let DataGridEvent::ValueEditorRequested { row, column } = event {
+                            Some(cx.subscribe(&grid, |this, grid, event, cx| match event {
+                                DataGridEvent::ValueEditorRequested { row, column } => {
                                     this.view_value(&grid, *row, *column, cx);
                                 }
+                                DataGridEvent::LoadMore { offset } => {
+                                    if let Some(sql) = this.last_sql.clone() {
+                                        this.more_task = Some(crate::data_grid::load_more_rows(
+                                            grid,
+                                            this.connection_id,
+                                            this.config.clone(),
+                                            sql,
+                                            *offset,
+                                            cx,
+                                        ));
+                                    }
+                                }
+                                DataGridEvent::SortRequested(_) => {}
                             }));
+                        this.last_sql = Some(sql_for_history.clone());
                         Outcome::Rows(grid)
                     }
                     Ok(QueryOutcome::Affected(count)) => {

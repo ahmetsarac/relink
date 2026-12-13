@@ -248,6 +248,17 @@ pub trait DbDriver: Send {
     /// TEK bir SQL ifadesini çalıştırır. Satır döndürüyorsa en fazla `max_rows` satır okur.
     fn execute(&mut self, sql: &str, max_rows: usize) -> Result<QueryOutcome, DbError>;
 
+    /// Bir sorgunun `offset`'ten sonraki en fazla `limit` satırı ("devamını yükle").
+    /// Sorgu `LIMIT/OFFSET` ile yeniden çalıştırılır.
+    fn fetch_page(
+        &mut self,
+        sql: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<QueryOutcome, DbError> {
+        self.execute(&paged_sql(sql, offset, limit), limit)
+    }
+
     /// Ağaçta görünen bir tablo adı için "tablonun içeriğini getir" SQL'i. Adın nasıl
     /// tırnaklanacağını (ve şema içerip içermediğini) her sürücü kendisi bilir.
     /// Bağlantı hâlâ kullanılabilir mi? Havuz, bir işlem hata verdiğinde bunu sorar:
@@ -308,6 +319,24 @@ pub fn quote_identifier(name: &str) -> String {
 }
 
 /// Bağlantı ayarına göre doğru sürücüyü açar. Şifre gerekiyorsa Keychain'den okunur.
+/// `sql`'in `offset`'ten sonraki satırlarını getiren SQL. Sorguda zaten bir `LIMIT` varsa
+/// alt sorguya sarılır; yoksa sonuna eklenir (MySQL, alt sorgudaki `ORDER BY`'ı yok
+/// sayabildiği için mümkünse sarmıyoruz). `limit + 1`: devamı var mı diye bakmak için
+/// `execute` bir fazlasını okur.
+pub fn paged_sql(sql: &str, offset: usize, limit: usize) -> String {
+    let base = sql.trim().trim_end_matches(';').trim_end();
+    let has_limit = base
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .any(|word| word == "limit");
+    let take = limit + 1;
+    if has_limit {
+        format!("SELECT * FROM ({base}) AS relink_page LIMIT {take} OFFSET {offset}")
+    } else {
+        format!("{base} LIMIT {take} OFFSET {offset}")
+    }
+}
+
 pub fn connect(config: &ConnectionConfig) -> Result<Box<dyn DbDriver>, DbError> {
     let password = config
         .secret_id
@@ -355,5 +384,24 @@ pub fn connect_with_password(
             let driver = mysql::MySqlDriver::connect(config, password)?;
             Ok(Box::new(driver))
         }
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::paged_sql;
+
+    #[test]
+    fn pages() {
+        assert_eq!(
+            paged_sql("SELECT * FROM t ORDER BY id;", 10000, 10000),
+            "SELECT * FROM t ORDER BY id LIMIT 10001 OFFSET 10000"
+        );
+        assert_eq!(
+            paged_sql("select * from t limit 50000", 10000, 10000),
+            "SELECT * FROM (select * from t limit 50000) AS relink_page LIMIT 10001 OFFSET 10000"
+        );
+        // "limited" gibi sözcükler LIMIT sayılmaz.
+        assert!(paged_sql("select limited from t", 5, 5).ends_with("from t LIMIT 6 OFFSET 5"));
     }
 }
