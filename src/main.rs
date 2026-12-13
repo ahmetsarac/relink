@@ -769,18 +769,19 @@ impl RootView {
             }))
     }
 
-    /// Hiç sekme yokken: karşılama ekranı (hızlı eylemler, bağlantılar, kısayollar).
+    /// Hiç sekme yokken: ekranın ortasında logo ve hızlı eylemler.
     fn render_welcome(&self, cx: &Context<Self>) -> AnyElement {
+        let has_connections = !self.sidebar.read(cx).connections().is_empty();
         let action = |id: &'static str, label: &'static str, shortcut: &'static str| {
             div()
                 .id(id)
-                .h(px(34.))
+                .w_full()
+                .h(px(36.))
                 .px_3()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_6()
                 .rounded_md()
                 .border_1()
                 .border_color(theme::line())
@@ -795,62 +796,46 @@ impl RootView {
                         .child(shortcut),
                 )
         };
-        let shortcuts = [
-            ("⌘↵", "İmleçteki ifadeyi çalıştır"),
-            ("⇧⌘↵", "Tümünü çalıştır"),
-            ("⌘.", "Sorguyu durdur"),
-            ("⌘Y", "Sorgu geçmişi"),
-            ("⌃Space", "Tamamlama"),
-            ("⌘R", "Yenile / çalıştır"),
-            ("⌘F", "Tablo filtresine git"),
-            ("⌘B", "Kenar çubuğu"),
-            ("⇧↵", "Değeri düzenleyicide aç"),
-            ("⇧⌘C", "Başlıklarla kopyala"),
-        ];
         div()
-            .id("welcome")
             .flex_1()
-            .overflow_y_scroll()
             .flex()
+            .items_center()
             .justify_center()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(620.))
-                    .px_8()
-                    .py_12()
+                    .w(px(320.))
                     .flex()
                     .flex_col()
-                    .gap_8()
+                    .items_center()
+                    .gap_6()
                     .child(
                         div()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 svg()
                                     .path(assets::icon::DATABASE)
-                                    .size(px(34.))
+                                    .size(px(40.))
                                     .text_color(theme::accent()),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(APP_NAME),
-                                    )
-                                    .child(div().text_xs().text_color(theme::text_faint()).child(
-                                        format!("Sürüm {APP_VERSION} · SQLite, PostgreSQL, MySQL"),
-                                    )),
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(APP_NAME),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_faint())
+                                    .child(format!("Sürüm {APP_VERSION}")),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -864,76 +849,26 @@ impl RootView {
                                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .pb_1()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_muted())
-                                    .child("Kısayollar"),
-                            )
-                            .children(shortcuts.into_iter().map(|(keys, what)| {
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_3()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .w(px(70.))
-                                            .font_family(theme::DATA_FONT)
-                                            .text_color(theme::accent())
-                                            .child(keys),
-                                    )
-                                    .child(div().text_color(theme::text_muted()).child(what))
-                            })),
-                    ),
+                    .when(has_connections, |page| {
+                        page.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_faint())
+                                .child("ya da soldaki ağaçtan bir tablo açın"),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    /// Karşılama ekranı yalnızca hiç bağlantı ve sekme yokken (ilk açılış) görünür;
-    /// o sırada kenar çubuğu gizlenir.
-    fn showing_welcome(&self, cx: &App) -> bool {
+    /// İlk açılış (hiç bağlantı ve sekme yok): kenar çubuğu gizlenir.
+    fn first_launch(&self, cx: &App) -> bool {
         self.tabs.is_empty() && self.sidebar.read(cx).connections().is_empty()
     }
 
     fn render_active_tab(&self, cx: &Context<Self>) -> AnyElement {
         let Some(tab) = self.active_tab.and_then(|ix| self.tabs.get(ix)) else {
-            if self.showing_welcome(cx) {
-                return self.render_welcome(cx);
-            }
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    svg()
-                        .path(assets::icon::TABLE)
-                        .size(px(36.))
-                        .text_color(theme::line_strong()),
-                )
-                .child(
-                    div()
-                        .text_color(theme::text_muted())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Bir tablo açın"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_faint())
-                        .child("Soldaki ağaçta bir bağlantıyı açıp tablosuna tıklayın."),
-                )
-                .into_any_element();
+            return self.render_welcome(cx);
         };
         match &tab.kind {
             TabKind::Query(query) => div()
@@ -1030,7 +965,7 @@ impl Render for RootView {
                     // Bir kaydırma kabının üstündeki her flex_1 ata `overflow_hidden` olmalı;
                     // yoksa içerik kendi boyutu kadar büyür ve hiçbir şey kaymaz.
                     .overflow_hidden()
-                    .when(self.sidebar_visible && !self.showing_welcome(cx), |row| {
+                    .when(self.sidebar_visible && !self.first_launch(cx), |row| {
                         row.child(
                             div()
                                 .w(px(self.sidebar_width))
