@@ -67,6 +67,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   Tüneli sistemdeki `ssh` açar (`-N -L`), bu yüzden `~/.ssh/config` takma adları,
   `ProxyJump`, ssh-agent ve anahtarlar çalışır. Tünel bağlantıyla yaşar: bağlantı kapanınca
   `ssh` da kapanır; koparsa havuz tüneli de yeniden açar. Sorgu iptali tünelden geçer.
+- **Ağaçta yenileme ve arama:** başlıktaki yenile düğmesi (ya da bağlantının sağ tık
+  menüsünde "Yenile") şemaları ve açık klasörleri yeniden yükler, açık dallar açık kalır.
+  Arama kutusu yazdıkça tablo/view/index/trigger adlarını süzer; açık bağlantılarda
+  Tables ve Views klasörleri gerekirse kendiliğinden yüklenir. Esc aramayı temizler.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -84,10 +88,9 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 ## Kalanlar
 
 ### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] Ağaçta **yenileme** (⌘R) ve **arama**.
-2. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
+1. [ ] 10.000 satırdan sonrasını **kaydırdıkça yüklemek** (sona gelince sonraki parti arka
    planda gelir; çizim zaten virtualize, sınır bellek ve ağ için).
-3. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+2. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;

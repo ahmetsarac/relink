@@ -162,7 +162,7 @@ struct RootView {
 
 impl RootView {
     fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sidebar = cx.new(|_| Sidebar::new());
+        let sidebar = cx.new(Sidebar::new);
         // `subscribe_in`: olay işleyicisine `window` da gelir (editöre odaklanmak için gerekli).
         let subscription = cx.subscribe_in(
             &sidebar,

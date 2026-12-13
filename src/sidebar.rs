@@ -1,8 +1,9 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, ClickEvent, Context, Div, ElementId, EventEmitter, FontWeight,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, PromptButton,
-    PromptLevel, Render, Rgba, Stateful, Styled, Task, Window, anchored, deferred, div, px, svg,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, EventEmitter,
+    FontWeight, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    PromptButton, PromptLevel, Render, Rgba, Stateful, Styled, Subscription, Task, Window,
+    anchored, deferred, div, px, svg,
 };
 use gpui::{InteractiveElement, StatefulInteractiveElement};
 
@@ -12,6 +13,7 @@ use crate::connection::DbKind;
 use crate::db::pool::Pool;
 use crate::db::{ObjectKind, TableDetails};
 use crate::storage;
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
 /// Ağaçta bir dalın içeriğinin yüklenme durumu.
@@ -117,6 +119,8 @@ struct ConnectionNode {
     /// Şemalar bağlantı ilk açıldığında yüklenir.
     schemas: LoadState<Vec<SchemaNode>>,
     load_task: Option<Task<()>>,
+    /// Yenilemeden önce hangi şema/klasörler açıktı: yeni liste gelince geri açılır.
+    restore: Option<Vec<(String, bool, Vec<ObjectKind>)>>,
 }
 
 impl ConnectionNode {
@@ -127,6 +131,7 @@ impl ConnectionNode {
             expanded: false,
             schemas: LoadState::NotLoaded,
             load_task: None,
+            restore: None,
         }
     }
 }
@@ -153,6 +158,9 @@ pub struct Sidebar {
     selected: Option<TreeKey>,
     next_id: usize,
     context_menu: Option<ContextMenu>,
+    /// Ağaçta arama kutusu: doluysa yalnızca adı eşleşen nesneler görünür.
+    search: Entity<TextInput>,
+    _subscriptions: Vec<Subscription>,
 }
 
 pub enum SidebarEvent {
@@ -179,7 +187,7 @@ pub enum SidebarEvent {
 impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let connections = match storage::load_connections() {
             Ok(list) if list.is_empty() => {
                 let mut connections = Self::sample_connections();
@@ -218,11 +226,105 @@ impl Sidebar {
             .map(|(id, config)| ConnectionNode::new(id, config))
             .collect();
         let next_id = nodes.len();
+        let search = cx.new(|cx| TextInput::new("Tablo ara", cx).compact());
+        let subscriptions = vec![
+            // Her harfte yeniden süz; arama başlayınca gerekli klasörleri yükle.
+            cx.observe(&search, |this, _search, cx| {
+                this.load_for_search(cx);
+                cx.notify();
+            }),
+            cx.subscribe(&search, |_this, search, event, cx| {
+                if let TextInputEvent::Cancel = event {
+                    search.update(cx, |search, cx| search.set_text("", cx));
+                }
+            }),
+        ];
         Self {
             nodes,
             selected: None,
             next_id,
             context_menu: None,
+            search,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Arama metni (küçük harfle); boşsa `None`.
+    fn search_text(&self, cx: &App) -> Option<String> {
+        let text = self.search.read(cx).text().trim().to_lowercase();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Arama yapılırken açık bağlantılardaki Tables ve Views klasörlerini (yüklenmemişse)
+    /// yükle: aranan tablo kapalı bir klasörde olabilir.
+    fn load_for_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_text(cx).is_none() {
+            return;
+        }
+        let mut wanted = Vec::new();
+        for node in &self.nodes {
+            if let (true, LoadState::Loaded(schemas)) = (node.expanded, &node.schemas) {
+                for schema in schemas {
+                    for folder in &schema.folders {
+                        if matches!(folder.kind, ObjectKind::Table | ObjectKind::View)
+                            && matches!(folder.items, LoadState::NotLoaded)
+                        {
+                            wanted.push((node.id, schema.name.clone(), folder.kind));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, schema, kind) in wanted {
+            self.load_folder(id, schema, kind, cx);
+        }
+    }
+
+    /// Bağlantının şemalarını ve açık klasörlerini yeniden yükler; açık dallar açık kalır.
+    pub fn refresh_connection(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        if let LoadState::Loaded(schemas) = &node.schemas {
+            node.restore = Some(
+                schemas
+                    .iter()
+                    .map(|schema| {
+                        let open = schema
+                            .folders
+                            .iter()
+                            .filter(|folder| folder.expanded)
+                            .map(|folder| folder.kind)
+                            .collect();
+                        (schema.name.clone(), schema.expanded, open)
+                    })
+                    .collect(),
+            );
+        }
+        node.expanded = true;
+        self.load_schemas(id, cx);
+        cx.notify();
+    }
+
+    /// Başlıktaki yenile düğmesi: seçili bağlantı, yoksa açık olanların hepsi.
+    fn refresh_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected.as_ref().map(|key| match key {
+            TreeKey::Connection(id)
+            | TreeKey::Schema(id, _)
+            | TreeKey::Folder(id, _, _)
+            | TreeKey::Item(id, _, _, _) => *id,
+        });
+        let ids: Vec<usize> = match selected {
+            Some(id) => vec![id],
+            None => self
+                .nodes
+                .iter()
+                .filter(|node| node.expanded)
+                .map(|node| node.id)
+                .collect(),
+        };
+        for id in ids {
+            self.refresh_connection(id, cx);
         }
     }
 
@@ -451,7 +553,10 @@ impl Sidebar {
                 .await;
             this.update(cx, |this, cx| {
                 // Beklerken bağlantı silinmiş olabilir: id ile ara.
+                // Yenilemeden sonra yeniden açılacak klasörler.
+                let mut reopen = Vec::new();
                 if let Some(node) = this.node_mut(id) {
+                    let restore = node.restore.take();
                     node.schemas = match result {
                         Ok(names) => {
                             let mut schemas: Vec<SchemaNode> =
@@ -461,11 +566,26 @@ impl Sidebar {
                             if let [only] = schemas.as_mut_slice() {
                                 only.expanded = true;
                             }
+                            for (name, expanded, open) in restore.into_iter().flatten() {
+                                if let Some(schema) = schemas.iter_mut().find(|s| s.name == name) {
+                                    schema.expanded |= expanded;
+                                    for folder in &mut schema.folders {
+                                        if open.contains(&folder.kind) {
+                                            folder.expanded = true;
+                                            reopen.push((name.clone(), folder.kind));
+                                        }
+                                    }
+                                }
+                            }
                             LoadState::Loaded(schemas)
                         }
                         Err(error) => LoadState::Failed(error.to_string()),
                     };
                 }
+                for (schema, kind) in reopen {
+                    this.load_folder(id, schema, kind, cx);
+                }
+                this.load_for_search(cx);
                 cx.notify();
             })
             .ok();
@@ -624,6 +744,7 @@ impl Sidebar {
     /// Ağacı düz bir satır listesine çevirir: yalnızca açık olan dalların çocukları eklenir.
     fn render_rows(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
+        let search = self.search_text(cx);
 
         for node in &self.nodes {
             let id = node.id;
@@ -667,8 +788,12 @@ impl Sidebar {
                 }
                 LoadState::Loaded(schemas) => schemas,
             };
+            let before = rows.len();
             for (sx, schema) in schemas.iter().enumerate() {
-                self.render_schema(id, sx, schema, &mut rows, cx);
+                self.render_schema(id, sx, schema, search.as_deref(), &mut rows, cx);
+            }
+            if search.is_some() && rows.len() == before {
+                rows.push(message_row(1, "Eşleşen nesne yok", false));
             }
         }
         rows
@@ -782,14 +907,36 @@ impl Sidebar {
         id: usize,
         sx: usize,
         schema: &SchemaNode,
+        search: Option<&str>,
         rows: &mut Vec<AnyElement>,
         cx: &Context<Self>,
     ) {
+        // Aramada: eşleşen nesnesi olan klasörler (ve onların şeması) açık görünür, gerisi gizli.
+        let matches = |folder: &FolderNode| -> Vec<usize> {
+            match (&folder.items, search) {
+                (LoadState::Loaded(items), Some(needle)) => items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.name.to_lowercase().contains(needle))
+                    .map(|(ix, _)| ix)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        if search.is_some()
+            && schema
+                .folders
+                .iter()
+                .all(|folder| matches(folder).is_empty())
+        {
+            return;
+        }
+        let schema_open = schema.expanded || search.is_some();
         rows.push(
             tree_row(
                 format!("s{id}-{sx}"),
                 1,
-                Some(schema.expanded),
+                Some(schema_open),
                 (icon::SCHEMA, theme::icon_schema()),
                 schema.name.clone(),
                 self.selected == Some(TreeKey::Schema(id, sx)),
@@ -797,13 +944,21 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _event, _window, cx| this.click_schema(id, sx, cx)))
             .into_any_element(),
         );
-        if !schema.expanded {
+        if !schema_open {
             return;
         }
 
         for folder in &schema.folders {
             let kind = folder.kind;
+            let found = matches(folder);
+            if search.is_some() && found.is_empty() {
+                continue;
+            }
+            let folder_open = folder.expanded || search.is_some();
             let label = match &folder.items {
+                LoadState::Loaded(items) if search.is_some() => {
+                    format!("{} ({}/{})", kind.label(), found.len(), items.len())
+                }
                 LoadState::Loaded(items) => format!("{} ({})", kind.label(), items.len()),
                 _ => kind.label().to_string(),
             };
@@ -811,7 +966,7 @@ impl Sidebar {
                 tree_row(
                     format!("f{id}-{sx}-{kind:?}"),
                     2,
-                    Some(folder.expanded),
+                    Some(folder_open),
                     (icon::FOLDER, theme::icon_folder()),
                     label,
                     self.selected == Some(TreeKey::Folder(id, sx, kind)),
@@ -823,7 +978,7 @@ impl Sidebar {
                 )
                 .into_any_element(),
             );
-            if !folder.expanded {
+            if !folder_open {
                 continue;
             }
 
@@ -836,6 +991,9 @@ impl Sidebar {
                 }
                 LoadState::Loaded(items) => {
                     for (ix, item) in items.iter().enumerate() {
+                        if search.is_some() && !found.contains(&ix) {
+                            continue;
+                        }
                         let is_table = kind == ObjectKind::Table;
                         rows.push(
                             tree_row(
@@ -895,7 +1053,27 @@ impl Render for Sidebar {
                     .pr_2()
                     .text_color(theme::text_muted())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Bağlantılar")
+                    .child(div().flex_1().child("Bağlantılar"))
+                    .child(
+                        div()
+                            .id("refresh-tree")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::hover()))
+                            .child(
+                                svg()
+                                    .path(icon::REFRESH)
+                                    .size(px(13.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .on_click(
+                                cx.listener(|this, _event, _window, cx| this.refresh_selected(cx)),
+                            ),
+                    )
                     .child(
                         div()
                             .id("add-connection")
@@ -912,6 +1090,13 @@ impl Render for Sidebar {
                                 cx.emit(SidebarEvent::AddConnectionRequested);
                             })),
                     ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .flex_shrink_0()
+                    .child(self.search.clone()),
             )
             // Satırlar ayrı bir kapta: başlık sabit kalır, ağaç uzarsa yalnızca bu kısım kayar.
             .child(
@@ -1093,6 +1278,14 @@ fn render_context_menu(node_id: usize, cx: &Context<Sidebar>) -> Stateful<Div> {
                         });
                     }
                     cx.notify();
+                },
+            )),
+        )
+        .child(
+            menu_item("menu-refresh", "Yenile", false).on_click(cx.listener(
+                move |this, _event, _window, cx| {
+                    this.context_menu = None;
+                    this.refresh_connection(node_id, cx);
                 },
             )),
         )
