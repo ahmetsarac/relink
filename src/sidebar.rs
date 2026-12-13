@@ -121,6 +121,8 @@ struct ConnectionNode {
     load_task: Option<Task<()>>,
     /// Yenilemeden önce hangi şema/klasörler açıktı: yeni liste gelince geri açılır.
     restore: Option<Vec<(String, bool, Vec<ObjectKind>)>>,
+    /// Son ölçülen gecikme (`SELECT 1` gidiş-dönüşü); bağlantı satırında rozet.
+    latency: Option<std::time::Duration>,
 }
 
 impl ConnectionNode {
@@ -132,6 +134,7 @@ impl ConnectionNode {
             schemas: LoadState::NotLoaded,
             load_task: None,
             restore: None,
+            latency: None,
         }
     }
 }
@@ -547,9 +550,18 @@ impl Sidebar {
         let pool = Pool::global(cx);
         let task = cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { pool.run(id, &config, |driver| driver.list_schemas()) },
-                )
+                .background_spawn(async move {
+                    pool.run(id, &config, |driver| {
+                        let schemas = driver.list_schemas()?;
+                        // Gecikmeyi ölç: bağlantı açıkken tek bir küçük sorgunun süresi.
+                        let started = std::time::Instant::now();
+                        let latency = driver
+                            .execute("SELECT 1", 1)
+                            .ok()
+                            .map(|_| started.elapsed());
+                        Ok((schemas, latency))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| {
                 // Beklerken bağlantı silinmiş olabilir: id ile ara.
@@ -558,7 +570,8 @@ impl Sidebar {
                 if let Some(node) = this.node_mut(id) {
                     let restore = node.restore.take();
                     node.schemas = match result {
-                        Ok(names) => {
+                        Ok((names, latency)) => {
+                            node.latency = latency;
                             let mut schemas: Vec<SchemaNode> =
                                 names.into_iter().map(SchemaNode::new).collect();
                             // Tek şema varsa (SQLite'ta genelde `main`) kullanıcı bir tık daha
@@ -757,6 +770,24 @@ impl Sidebar {
                     format!("{} ({})", node.config.name, node.config.kind),
                     self.selected == Some(TreeKey::Connection(id)),
                 )
+                // Gecikme rozeti: "<1 ms", "12 ms"... (yeşil hızlı, sarı orta, kırmızı yavaş).
+                .when_some(node.latency, |row, latency| {
+                    let ms = latency.as_secs_f64() * 1000.;
+                    let (text, color) = match ms {
+                        ms if ms < 1. => ("<1 ms".to_string(), theme::success()),
+                        ms if ms < 50. => (format!("{ms:.0} ms"), theme::success()),
+                        ms if ms < 200. => (format!("{ms:.0} ms"), theme::accent()),
+                        ms => (format!("{ms:.0} ms"), theme::danger()),
+                    };
+                    row.child(div().flex_1()).child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(color)
+                            .opacity(0.8)
+                            .child(text),
+                    )
+                })
                 .on_click(
                     cx.listener(move |this, _event, _window, cx| this.click_connection(id, cx)),
                 )
@@ -1033,7 +1064,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(290.))
+            .size_full()
             .flex_shrink_0()
             .flex()
             .flex_col()

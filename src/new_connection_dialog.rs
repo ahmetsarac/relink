@@ -9,7 +9,7 @@ use crate::assets::icon;
 use crate::connection::{ConnectionConfig, DbKind, SshTunnel, SslMode};
 use crate::db::{self, QueryOutcome};
 use crate::secrets;
-use crate::text_input::TextInput;
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
 pub enum DialogEvent {
@@ -31,8 +31,23 @@ enum TestState {
     Failed(String),
 }
 
+gpui::actions!(connection_dialog, [CloseDialog]);
+
+/// Uygulama açılırken bir kez: Esc pencereyi kapatır (metin kutusu odakta değilken de).
+pub fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([gpui::KeyBinding::new(
+        "escape",
+        CloseDialog,
+        Some("ConnectionDialog"),
+    )]);
+}
+
 pub struct NewConnectionDialog {
     step: Step,
+    focus_handle: gpui::FocusHandle,
+    /// İlk çizimde odak pencereye (Esc hemen çalışsın).
+    focus_pending: bool,
+    _subscriptions: Vec<gpui::Subscription>,
     name_input: Entity<TextInput>,
     // SQLite
     path_input: Entity<TextInput>,
@@ -101,7 +116,10 @@ impl NewConnectionDialog {
         } else {
             "Şifre"
         };
-        Self {
+        let mut dialog = Self {
+            focus_handle: cx.focus_handle(),
+            focus_pending: true,
+            _subscriptions: Vec::new(),
             step: if editing.is_some() {
                 Step::Form(config.kind.clone())
             } else {
@@ -145,7 +163,35 @@ impl NewConnectionDialog {
                 TextInput::new("Boşsa ssh-agent", cx)
                     .with_text(ssh.key_path.clone().unwrap_or_default())
             }),
-        }
+        };
+        // Her metin kutusunda Enter kaydeder, Esc pencereyi kapatır.
+        let inputs = [
+            dialog.name_input.clone(),
+            dialog.path_input.clone(),
+            dialog.host_input.clone(),
+            dialog.port_input.clone(),
+            dialog.database_input.clone(),
+            dialog.user_input.clone(),
+            dialog.password_input.clone(),
+            dialog.ssh_host_input.clone(),
+            dialog.ssh_port_input.clone(),
+            dialog.ssh_user_input.clone(),
+            dialog.ssh_key_input.clone(),
+        ];
+        dialog._subscriptions = inputs
+            .iter()
+            .map(|input| {
+                cx.subscribe(input, |this, _input, event, cx| match event {
+                    TextInputEvent::Submit => {
+                        if matches!(this.step, Step::Form(_)) {
+                            this.submit(cx);
+                        }
+                    }
+                    TextInputEvent::Cancel => cx.emit(DialogEvent::Cancelled),
+                })
+            })
+            .collect();
+        dialog
     }
 
     /// Formdaki SSH ayarları; kapalıysa `None`.
@@ -723,7 +769,16 @@ fn styled_button(id: &'static str, bg: Rgba, hover_bg: Rgba) -> Stateful<Div> {
 }
 
 impl Render for NewConnectionDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_pending) {
+            // Düzenlemede ilk alana, tür seçiminde pencerenin kendisine.
+            if matches!(self.step, Step::Form(_)) {
+                let focus = self.name_input.focus_handle(cx);
+                window.focus(&focus, cx);
+            } else {
+                window.focus(&self.focus_handle, cx);
+            }
+        }
         let editing = self.editing.is_some();
         let title = match &self.step {
             Step::ChooseKind => "Yeni bağlantı".to_string(),
@@ -758,6 +813,11 @@ impl Render for NewConnectionDialog {
         };
 
         div()
+            .key_context("ConnectionDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(
+                cx.listener(|_this, _: &CloseDialog, _window, cx| cx.emit(DialogEvent::Cancelled)),
+            )
             .w(px(460.))
             .flex()
             .flex_col()

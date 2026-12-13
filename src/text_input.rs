@@ -37,6 +37,10 @@ actions!(
         Copy,
         Submit,
         Cancel,
+        FocusNext,
+        FocusPrevious,
+        Undo,
+        Redo,
     ]
 );
 
@@ -74,12 +78,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some(CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CONTEXT)),
         KeyBinding::new("escape", Cancel, Some(CONTEXT)),
+        // Tab / ⇧Tab: formda sonraki / önceki alana.
+        KeyBinding::new("cmd-z", Undo, Some(CONTEXT)),
+        KeyBinding::new("cmd-shift-z", Redo, Some(CONTEXT)),
+        KeyBinding::new("tab", FocusNext, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", FocusPrevious, Some(CONTEXT)),
     ]);
 }
 
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    /// Geri al / yinele: her biri bir düzenlemeden önceki (metin, seçim). Art arda ve
+    /// kısa aralıkla yazılan harfler tek adım sayılır.
+    undo_stack: Vec<(SharedString, Range<usize>)>,
+    redo_stack: Vec<(SharedString, Range<usize>)>,
+    last_edit: Option<std::time::Instant>,
     placeholder: SharedString,
     /// Seçili aralık (bayt olarak). Boşsa (`start == end`) bu sadece imleçtir.
     selected_range: Range<usize>,
@@ -107,8 +121,12 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // Tab sırasına girsin.
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit: None,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -378,6 +396,32 @@ impl TextInput {
 
     // ---- Yardımcılar ----
 
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((content, selection)) = self.undo_stack.pop() {
+            self.redo_stack.push((
+                std::mem::replace(&mut self.content, content),
+                self.selected_range.clone(),
+            ));
+            self.selected_range = selection;
+            self.last_edit = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((content, selection)) = self.redo_stack.pop() {
+            self.undo_stack.push((
+                std::mem::replace(&mut self.content, content),
+                self.selected_range.clone(),
+            ));
+            self.selected_range = selection;
+            self.last_edit = None;
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+    }
+
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
@@ -555,6 +599,21 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+
+        // Geri alma noktası: tek harf yazmaya devam ediliyorsa (1 sn içinde) yenisini açma.
+        let typing = new_text.chars().count() == 1 && range.is_empty();
+        let recent = self
+            .last_edit
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1));
+        if self.marked_range.is_none() && !(typing && recent) {
+            self.undo_stack
+                .push((self.content.clone(), self.selected_range.clone()));
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+        self.last_edit = typing.then(std::time::Instant::now);
 
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
@@ -905,6 +964,10 @@ impl Render for TextInput {
             .on_action(
                 cx.listener(|_this, _: &Cancel, _window, cx| cx.emit(TextInputEvent::Cancel)),
             )
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

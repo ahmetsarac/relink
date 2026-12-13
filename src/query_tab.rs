@@ -130,6 +130,10 @@ pub struct QueryTab {
     tx_open: bool,
     tx_count: usize,
     pool: Pool,
+    /// Editörün yükseklikteki payı (0..1) ve sürükleniyor mu; gövdenin yeri (oran için).
+    editor_share: f32,
+    resizing: bool,
+    body_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
 }
 
 impl Drop for QueryTab {
@@ -175,6 +179,9 @@ impl QueryTab {
             tx_open: false,
             tx_count: 0,
             pool: Pool::global(cx),
+            editor_share: 0.4,
+            resizing: false,
+            body_bounds: Default::default(),
         }
         .with_catalog(cx)
     }
@@ -1085,6 +1092,31 @@ impl Focusable for QueryTab {
 
 impl Render for QueryTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Hep kurulu: sürükleme başladığı an hareketleri alır.
+        let resize_listener = {
+            let (on_move, on_end) = (cx.entity(), cx.entity());
+            let bounds = self.body_bounds.clone();
+            crate::splitter::drag_listener(
+                move |position, _, cx| {
+                    let area = bounds.get();
+                    on_move.update(cx, |this, cx| {
+                        if this.resizing && area.size.height > px(0.) {
+                            let share = (position.y - area.top()) / area.size.height;
+                            this.editor_share = share.clamp(0.12, 0.88);
+                            cx.notify();
+                        }
+                    });
+                },
+                move |_, cx| {
+                    on_end.update(cx, |this, cx| {
+                        if this.resizing {
+                            this.resizing = false;
+                            cx.notify();
+                        }
+                    })
+                },
+            )
+        };
         div()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::cancel_action))
@@ -1096,25 +1128,47 @@ impl Render for QueryTab {
             .flex_col()
             .overflow_hidden()
             .child(self.render_toolbar(cx))
-            // Editör üstte, sonuçlar altta. Editör yüksekliğin %40'ı.
-            .child(
-                div()
-                    .h(relative(0.4))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .border_b_1()
-                    .border_color(theme::line_strong())
-                    .child(self.editor.clone()),
-            )
+            // Editör üstte, sonuçlar altta; aradaki çizgi sürüklenerek oran değişir.
             .child(
                 div()
                     .flex_1()
+                    .relative()
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .children(self.render_result_tabs(cx))
-                    .child(self.render_outcome()),
+                    .child(crate::splitter::bounds_tracker(self.body_bounds.clone()))
+                    .child(
+                        div()
+                            .h(relative(self.editor_share))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(self.editor.clone()),
+                    )
+                    .child({
+                        let entity = cx.entity();
+                        crate::splitter::handle(
+                            "editor-splitter",
+                            crate::splitter::Axis::Horizontal,
+                            self.resizing,
+                            move |_, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.resizing = true;
+                                    cx.notify();
+                                })
+                            },
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .children(self.render_result_tabs(cx))
+                            .child(self.render_outcome()),
+                    ),
             )
+            .child(resize_listener)
             .children(self.render_history(cx))
             .when_some(self.value_viewer.as_ref(), |root, (viewer, _)| {
                 root.child(

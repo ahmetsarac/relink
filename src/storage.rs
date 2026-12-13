@@ -131,6 +131,8 @@ pub struct Session {
     pub window: Option<(f32, f32, f32, f32)>,
     #[serde(default = "yes")]
     pub sidebar_visible: bool,
+    #[serde(default)]
+    pub sidebar_width: Option<f32>,
 }
 
 fn yes() -> bool {

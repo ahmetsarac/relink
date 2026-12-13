@@ -10,6 +10,7 @@ mod new_connection_dialog;
 mod query_tab;
 mod secrets;
 mod sidebar;
+mod splitter;
 mod storage;
 mod table_tab;
 mod text_input;
@@ -151,6 +152,9 @@ struct RootView {
     dialog: Option<Entity<NewConnectionDialog>>,
     dialog_subscription: Option<Subscription>,
     sidebar_visible: bool,
+    /// Kenar çubuğunun genişliği (sürüklenerek değişir) ve sürükleniyor mu.
+    sidebar_width: f32,
+    resizing_sidebar: bool,
     /// Kökün odağı: hiçbir şey odakta değilken menü ve kısayol eylemleri buraya gelsin.
     /// (gpui, eylemi dinleyen biri odak yolunda değilse menü öğesini devre dışı gösterir.)
     focus_handle: gpui::FocusHandle,
@@ -201,6 +205,8 @@ impl RootView {
             dialog: None,
             dialog_subscription: None,
             sidebar_visible: session.sidebar_visible,
+            sidebar_width: session.sidebar_width.unwrap_or(290.),
+            resizing_sidebar: false,
             focus_handle: cx.focus_handle(),
             saved_session: session.clone(),
             window_bounds: session.window,
@@ -282,6 +288,7 @@ impl RootView {
             active: self.active_tab,
             window: self.window_bounds,
             sidebar_visible: self.sidebar_visible,
+            sidebar_width: Some(self.sidebar_width),
         }
     }
 
@@ -739,7 +746,27 @@ impl Render for RootView {
                     // Bir kaydırma kabının üstündeki her flex_1 ata `overflow_hidden` olmalı;
                     // yoksa içerik kendi boyutu kadar büyür ve hiçbir şey kaymaz.
                     .overflow_hidden()
-                    .when(self.sidebar_visible, |row| row.child(self.sidebar.clone()))
+                    .when(self.sidebar_visible, |row| {
+                        let entity = cx.entity();
+                        row.child(
+                            div()
+                                .w(px(self.sidebar_width))
+                                .flex_shrink_0()
+                                .h_full()
+                                .child(self.sidebar.clone()),
+                        )
+                        .child(splitter::handle(
+                            "sidebar-splitter",
+                            splitter::Axis::Vertical,
+                            self.resizing_sidebar,
+                            move |_, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.resizing_sidebar = true;
+                                    cx.notify();
+                                })
+                            },
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -770,6 +797,28 @@ impl Render for RootView {
                         bar.child(format!("{} sekme açık", self.tabs.len()))
                     }),
             )
+            // Hep kurulu: sürükleme başladığı an (bir sonraki çizimi beklemeden) hareketleri alır.
+            .child({
+                let (on_move, on_end) = (cx.entity(), cx.entity());
+                splitter::drag_listener(
+                    move |position, _, cx| {
+                        on_move.update(cx, |this, cx| {
+                            if this.resizing_sidebar {
+                                this.sidebar_width = f32::from(position.x).clamp(180., 640.);
+                                cx.notify();
+                            }
+                        })
+                    },
+                    move |_, cx| {
+                        on_end.update(cx, |this, cx| {
+                            if this.resizing_sidebar {
+                                this.resizing_sidebar = false;
+                                cx.notify();
+                            }
+                        })
+                    },
+                )
+            })
             .when_some(self.dialog.clone(), |root, dialog| {
                 root.child(
                     div()
@@ -796,6 +845,7 @@ fn main() {
             code_editor::bind_keys(cx);
             value_editor::bind_keys(cx);
             query_tab::bind_keys(cx);
+            new_connection_dialog::bind_keys(cx);
             install_menus_and_keys(cx);
             let session = storage::load_session();
             let bounds = match session.window {

@@ -88,6 +88,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   Rollback. Editöre yazılan `BEGIN` / `COMMIT` / `ROLLBACK` da aynı yoldan gider. Açık
   işlemli sekme kapatılırken sorulur; kapanınca işlem geri alınır. Bağlantı koparsa
   ifade işlem dışında tekrar denenmez.
+- **Arayüz ayrıntıları:** kenar çubuğu genişliği ve SQL sekmesindeki editör/sonuç oranı
+  sürüklenerek değişir (genişlik oturumda saklanır). Editörde çok satırlı `/* */` yorumları
+  renklenir, uzun satırlarda altta yatay konum çubuğu görünür. Bağlantı penceresinde Enter
+  kaydeder, Esc kapatır, Tab/⇧Tab alanlar arasında gezer. Tüm metin kutularında ⌘Z / ⇧⌘Z.
+  Bağlantı satırında gecikme rozeti (`<1 ms`, `12 ms`).
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -113,11 +118,6 @@ Hepsi tamamlandı (yukarıda "Hazır olanlar").
 - [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
 - [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
-- [ ] Editör/sonuç sınırını ve sidebar genişliğini sürükleyerek değiştirmek.
-- [ ] Editörde çok satırlı `/* */` vurgusu; uzun satırlarda yatay kaydırma çubuğu.
-- [ ] Dialog'da Enter ile kaydetme, Esc ile kapatma, Tab ile alanlar arası geçiş.
-- [ ] Bağlantı formundaki metin kutularında da geri al / yinele.
-- [ ] Bağlantı satırında gecikme rozeti (`<1 ms`).
 - [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
 - [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
 - [ ] Projeye **LICENSE** dosyası eklemek.

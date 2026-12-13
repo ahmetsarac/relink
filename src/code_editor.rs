@@ -1245,6 +1245,8 @@ impl Element for CodeElement {
         let mut lines = Vec::new();
         let mut numbers = Vec::new();
         let starts = editor.line_starts();
+        // Önceki satırdan süren bir `/* ... */` yorumunun içinde miyiz?
+        let mut in_block_comment = false;
         for (ix, start) in starts.iter().enumerate() {
             let end = starts
                 .get(ix + 1)
@@ -1254,7 +1256,7 @@ impl Element for CodeElement {
             let runs = if editor.plain {
                 vec![run(text.len(), &style.font(), theme::text())]
             } else {
-                highlight_runs(text, &style.font())
+                highlight_with_blocks(text, &style.font(), &mut in_block_comment)
             };
             lines.push(window.text_system().shape_line(
                 SharedString::from(text.to_string()),
@@ -1458,6 +1460,30 @@ impl Element for CodeElement {
                 .ok();
         }
 
+        // Uzun satırlar varsa altta ince bir yatay kaydırma göstergesi.
+        {
+            let editor = self.editor.read(cx);
+            let visible = editor.visible_width.get();
+            let content = editor.content_width.get() + 24.;
+            let viewport = editor.scroll.bounds();
+            if content > visible && visible > 0. && viewport.size.height > px(0.) {
+                let track_left = f32::from(viewport.left()) + GUTTER_WIDTH;
+                let thumb = (visible * visible / content).max(24.);
+                let ratio = (editor.scroll_x.get() / (content - visible)).clamp(0., 1.);
+                let x = track_left + ratio * (visible - thumb);
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(x), viewport.bottom() - px(6.)),
+                            size(px(thumb), px(4.)),
+                        ),
+                        theme::scrollbar(),
+                    )
+                    .corner_radii(px(2.)),
+                );
+            }
+        }
+
         let lines = std::mem::take(&mut prepaint.lines);
         self.editor.update(cx, |editor, _| {
             editor.layout = Some(EditorLayout {
@@ -1652,6 +1678,93 @@ fn highlight_runs(line: &str, font: &gpui::Font) -> Vec<TextRun> {
         .collect()
 }
 
+/// `line`'da (metin sabiti ve `--` yorumu dışında) bir `/*` başlangıcının yeri.
+fn block_comment_start(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut ix = 0;
+    while ix < bytes.len() {
+        let byte = bytes[ix];
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None => match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'-' if bytes.get(ix + 1) == Some(&b'-') => return None,
+                b'/' if bytes.get(ix + 1) == Some(&b'*') => return Some(ix),
+                _ => {}
+            },
+        }
+        ix += 1;
+    }
+    None
+}
+
+/// Satırı renklendirir; `/* ... */` yorumları birden çok satıra yayılabilir:
+/// `in_block` önceki satırdan gelen durumu taşır ve bu satırın sonundaki durumla güncellenir.
+fn highlight_with_blocks(line: &str, font: &gpui::Font, in_block: &mut bool) -> Vec<TextRun> {
+    let mut comment_font = font.clone();
+    comment_font.style = FontStyle::Italic;
+    let mut runs = Vec::new();
+    let mut pos = 0;
+    while pos < line.len() {
+        if *in_block {
+            match line[pos..].find("*/") {
+                Some(close) => {
+                    let end = pos + close + 2;
+                    runs.push(run(end - pos, &comment_font, theme::syntax_comment()));
+                    pos = end;
+                    *in_block = false;
+                }
+                None => {
+                    runs.push(run(
+                        line.len() - pos,
+                        &comment_font,
+                        theme::syntax_comment(),
+                    ));
+                    pos = line.len();
+                }
+            }
+        } else {
+            match block_comment_start(&line[pos..]) {
+                Some(open) => {
+                    if open > 0 {
+                        runs.extend(highlight_runs(&line[pos..pos + open], font));
+                    }
+                    pos += open;
+                    *in_block = true;
+                    // `/*` iki karakterini yorumun parçası say (aynı satırda kapanabilir).
+                    let after = pos + 2;
+                    match line[after.min(line.len())..].find("*/") {
+                        Some(close) => {
+                            let end = after + close + 2;
+                            runs.push(run(end - pos, &comment_font, theme::syntax_comment()));
+                            pos = end;
+                            *in_block = false;
+                        }
+                        None => {
+                            runs.push(run(
+                                line.len() - pos,
+                                &comment_font,
+                                theme::syntax_comment(),
+                            ));
+                            pos = line.len();
+                        }
+                    }
+                }
+                None => {
+                    runs.extend(highlight_runs(&line[pos..], font));
+                    pos = line.len();
+                }
+            }
+        }
+    }
+    if runs.is_empty() {
+        runs.push(run(0, font, theme::text()));
+    }
+    runs
+}
+
 // ---- Hangi ifade çalıştırılacak? ----
 
 /// `cursor`'un içinde bulunduğu SQL ifadesinin aralığı. İfadeler `;` ile ayrılır;
@@ -1770,6 +1883,28 @@ mod pure_tests {
         // Sondaki boşlukta: son ifade.
         let last = statement_at(text, text.len());
         assert_eq!(text[last].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
+    }
+
+    #[test]
+    fn block_comments_span_lines() {
+        let font = gpui::font("Menlo");
+        let mut in_block = false;
+        let lens = |runs: Vec<TextRun>| runs.iter().map(|r| r.len).sum::<usize>();
+        let line1 = "SELECT 1 /* başla";
+        assert_eq!(
+            lens(highlight_with_blocks(line1, &font, &mut in_block)),
+            line1.len()
+        );
+        assert!(in_block);
+        let line2 = "hâlâ yorum */ FROM t";
+        let runs = highlight_with_blocks(line2, &font, &mut in_block);
+        assert_eq!(lens(runs.clone()), line2.len());
+        assert!(!in_block);
+        assert_eq!(runs[0].len, "hâlâ yorum */".len());
+        // Metin içindeki /* yorum başlatmaz.
+        let mut in_block = false;
+        highlight_with_blocks("SELECT '/*' FROM t", &font, &mut in_block);
+        assert!(!in_block);
     }
 
     #[test]
