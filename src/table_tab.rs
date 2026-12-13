@@ -232,6 +232,10 @@ impl TableTab {
                 .await;
             this.update(cx, |this, cx| {
                 this.last_run = Some((elapsed, sql));
+                // "Durduruluyor..." mesajı yükleme bitince kalkar.
+                if this.notice.as_ref().is_some_and(|(text, _)| text == "Durduruluyor...") {
+                    this.notice = None;
+                }
                 this.state = match result {
                     Ok((details, QueryOutcome::Rows { result, truncated })) => {
                         let TableDetails { columns, .. } = details;
@@ -757,12 +761,37 @@ impl TableTab {
             .into_any_element()
     }
 
-    fn render_body(&self) -> AnyElement {
+    /// Yükleme sürerken "Durdur": sorguyu sunucuda iptal eder.
+    fn stop_loading(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.state, State::Loading) {
+            return;
+        }
+        let pool = Pool::global(cx);
+        let id = self.connection_id;
+        cx.background_spawn(async move {
+            if let Err(error) = pool.cancel(id) {
+                log::warn!("durdurulamadı: {error}");
+            }
+        })
+        .detach();
+        self.notice = Some(("Durduruluyor...".to_string(), false));
+        cx.notify();
+    }
+
+    fn render_body(&self, cx: &Context<Self>) -> AnyElement {
         match &self.state {
             State::Loading => div()
                 .p_3()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
                 .text_color(theme::text_muted())
                 .child("Veri yükleniyor...")
+                .child(
+                    toolbar_button("stop-loading", "Durdur")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_loading(cx))),
+                )
                 .into_any_element(),
             State::Failed(error) => div()
                 .p_3()
@@ -821,7 +850,7 @@ impl Render for TableTab {
             .child(self.render_toolbar(cx))
             .when(self.mode == Mode::Ddl, |tab| tab.child(self.render_ddl()))
             .when(self.mode == Mode::Data, |tab| {
-                tab.child(self.render_body())
+                tab.child(self.render_body(cx))
                     .children(self.render_edit_bar(cx))
             })
             // Büyük düzenleyici: sekmenin üstünde, arkası karartılmış.

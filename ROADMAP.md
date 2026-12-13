@@ -107,6 +107,12 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   değiştirir, saat kalır; "Bugün", "Şimdi").
 - **Sertifikalar (Postgres, MySQL):** bağlantı formunda "Sertifikalar": kendi CA'sı (PEM) ile
   sunucu doğrulama, istemci sertifikası (PKCS#12 .p12) ile mTLS; sertifika şifresi Keychain'de.
+- **Paket ve imza:** `scripts/bundle.sh` release derlemesinden `target/bundle/Relink.app`'i
+  kurar (ikon `packaging/icon.svg`'den, Info.plist, `dev.relink.app`). Sabit bir kimlikle
+  imzalar: `RELINK_SIGN_IDENTITY` (ör. Developer ID) ya da bir kez
+  `scripts/create-signing-identity.sh` ile oluşturulan "relink Local Signing"; yoksa ad-hoc.
+  Sabit imza sayesinde Keychain izni her derlemede yeniden sorulmaz.
+- **Tablo yüklenirken Durdur:** uzun süren tablo yüklemesi de iptal edilebilir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -127,8 +133,7 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Faz 2 — İyileştirmeler
-- [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
-- [ ] Projeye **LICENSE** dosyası eklemek.
+Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Bilinçli olarak yapmayacaklarımız (en azından şimdilik)
 Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
@@ -138,22 +143,20 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 - Görev zamanlayıcı, veri üreteci (mock data), raporlama.
 - Onlarca veritabanı sürücüsü: SQLite, PostgreSQL ve MySQL'e odaklanıyoruz.
 - Excel / PDF gibi ağır dışa aktarım biçimleri (CSV ve JSON yeterli).
+- LICENSE dosyası: şimdilik eklenmiyor (karar verildi; tüm haklar saklı).
 
 ## Bilinen sorunlar
 
 - SSH tünelinde şifreyle giriş yok (anahtar / agent gerekir). Tünel üzerinden "Doğrula"
   SSL modu, sertifika 127.0.0.1 için olmadığından başarısız olur.
-- Tablo sekmesi yüklenirken henüz "Durdur" yok (yalnızca SQL sekmesinde var).
 - MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.
-- MySQL, `UPDATE` sonrasında "eşleşen" değil "gerçekten değişen" satır sayısını bildirir:
-  değeri aynı kalan satırlar sayılmaz (örn. `SET name = name` → 0 satır).
 - MySQL'de satır sınırına ulaşan çok büyük bir sorguda, kalan satırlar sunucudan okunup
   atılır; bu birkaç saniye sürebilir.
 - Bir bağlantı aynı anda tek bir iş yapabiliyor: uzun süren bir sorgu çalışırken aynı
   bağlantının klasörlerini açmak, sorgu bitene kadar bekler.
 - Postgres'te tanınmayan tipler (`int4range`, diziler...) `<tip_adı>` olarak gösteriliyor.
-- İmzasız geliştirme sürümünde macOS, yeniden derlemeden sonra Keychain iznini tekrar
-  sorabilir.
+- `cargo run` ile çalışan imzasız geliştirme sürümünde macOS, yeniden derlemeden sonra
+  Keychain iznini tekrar sorabilir; `scripts/bundle.sh` ile imzalanan paket sormaz.
 - Grid'deki sütun genişlikleri karakter sayısına göre tahmin ediliyor, gerçek metin
   genişliği ölçülmüyor.
 

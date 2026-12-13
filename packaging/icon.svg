@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Uygulama ikonu: macOS ızgarası (824 px'lik yuvarlak kare), uygulamanın renkleri. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2a3e"/>
+      <stop offset="1" stop-color="#0f1621"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6c66f"/>
+      <stop offset="1" stop-color="#e59f34"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="185" fill="none" stroke="#2c3b52" stroke-width="3"/>
+  <!-- Veritabanı silindiri -->
+  <g fill="none" stroke="url(#amber)" stroke-width="44" stroke-linecap="round">
+    <ellipse cx="472" cy="330" rx="200" ry="70"/>
+    <path d="M272 330 V 650 A 200 70 0 0 0 672 650 V 330"/>
+    <path d="M272 490 A 200 70 0 0 0 672 490"/>
+  </g>
+  <!-- Bağlantı (zincir halkası): silindirin sağ altında, koyu bir zemin üstünde -->
+  <circle cx="690" cy="700" r="150" fill="#131c2a"/>
+  <g fill="none" stroke="#5cc8e0" stroke-width="34" transform="rotate(-45 690 700)">
+    <rect x="560" y="655" width="150" height="90" rx="45"/>
+    <rect x="670" y="655" width="150" height="90" rx="45"/>
+  </g>
+</svg>
