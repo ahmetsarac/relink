@@ -1130,6 +1130,11 @@ impl DataGrid {
                     .map(|(column, (name, width))| {
                         let start_width = *width;
                         let sortable = self.sorting.is_some();
+                        // Bu sütun şu an genişletiliyor mu (fare nerede olursa olsun).
+                        let resizing = matches!(
+                            self.drag,
+                            Some(Drag::ResizeColumn { column: dragged, .. }) if dragged == column
+                        );
                         let arrow = match self.sorting {
                             Some(Some((sorted, true))) if sorted == column => Some("↑"),
                             Some(Some((sorted, false))) if sorted == column => Some("↓"),
@@ -1141,8 +1146,14 @@ impl DataGrid {
                             .flex()
                             .items_center()
                             .gap_1()
+                            // Sağ kenar çizgisi: genişletilirken amber (kenar çubuğu
+                            // ayırıcısı gibi 1 px), bırakılınca eski rengine döner.
                             .border_r_1()
-                            .border_color(theme::line())
+                            .border_color(if resizing {
+                                theme::accent()
+                            } else {
+                                theme::line()
+                            })
                             .when(sortable, |header| {
                                 header
                                     .cursor_pointer()
@@ -1169,7 +1180,9 @@ impl DataGrid {
                                     .right_0()
                                     .w(px(6.))
                                     .cursor(CursorStyle::ResizeLeftRight)
-                                    .hover(|style| style.bg(theme::accent()))
+                                    // Hover rengi yok: tutamaç fareyle birlikte kaydığı için
+                                    // gpui hover durumunu bırakınca güncellemiyor, vurgu takılı
+                                    // kalıyordu. Vurguyu `resizing` (sürükleme durumu) verir.
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(
