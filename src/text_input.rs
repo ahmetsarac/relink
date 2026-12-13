@@ -9,13 +9,15 @@
 use std::ops::Range;
 
 use crate::theme;
+use gpui::DispatchPhase;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
+use std::time::Duration;
 
 actions!(
     text_input,
@@ -88,6 +90,13 @@ pub struct TextInput {
     /// Son çizimden kalan bilgiler: fareyle tıklanan yeri harfe çevirmek için.
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Yatay kaydırma: metin kutudan uzunsa, imleç görünür kalsın diye metin bu kadar
+    /// sola kaydırılarak çizilir. Her çizimde imlece göre yeniden hesaplanır.
+    scroll_x: Pixels,
+    /// Sürükleyerek seçerken fare kutunun dışındaysa son konumu ve metni o yöne kaydırmaya
+    /// devam eden zamanlayıcı (fare kıpırdamasa da seçim büyüsün diye).
+    drag_position: Option<Point<Pixels>>,
+    drag_task: Option<Task<()>>,
     is_selecting: bool,
     /// Şifre alanı: her karakter `•` olarak çizilir, kopyalama kapalı.
     masked: bool,
@@ -106,6 +115,9 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
+            drag_position: None,
+            drag_task: None,
             is_selecting: false,
             masked: false,
             compact: false,
@@ -299,17 +311,69 @@ impl TextInput {
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.drag_position = None;
+        self.drag_task = None;
     }
 
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+    /// Sürükleyerek seçim. Pencere düzeyinde dinlenir (bkz. `TextElement::paint`): gpui'nin
+    /// `on_mouse_move`'u yalnızca fare kutunun üstündeyken çalışır, kenarı geçince seçim
+    /// dururdu.
+    fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.index_for_mouse_position(position), window, cx);
+        let outside = self
+            .last_bounds
+            .is_some_and(|bounds| position.x < bounds.left() || position.x > bounds.right());
+        if !outside {
+            self.drag_position = None;
+            self.drag_task = None;
+            return;
         }
+        self.drag_position = Some(position);
+        if self.drag_task.is_none() {
+            self.drag_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let more = this
+                        .update_in(cx, |this, window, cx| this.drag_tick(window, cx))
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Fare kenarın dışında beklerken: seçimi görünen alanın bir adım ötesine uzatır;
+    /// çizim imleci göstermek için metni o kadar kaydırır. Uzaklaştıkça hızlanır.
+    fn drag_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (Some(position), Some(bounds), Some(line)) = (
+            self.drag_position,
+            self.last_bounds,
+            self.last_layout.as_ref(),
+        ) else {
+            return false;
+        };
+        if !self.is_selecting {
+            return false;
+        }
+        let right = position.x > bounds.right();
+        let beyond = if right {
+            position.x - bounds.right()
+        } else {
+            bounds.left() - position.x
+        };
+        let step = (beyond / 3.).clamp(px(4.), px(40.));
+        let target = if right {
+            self.scroll_x + bounds.size.width + step
+        } else {
+            self.scroll_x - step
+        };
+        let index = self.from_display(line.closest_index_for_x(target.max(px(0.))));
+        self.select_to(index, window, cx);
+        true
     }
 
     // ---- Yardımcılar ----
@@ -343,7 +407,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.from_display(line.closest_index_for_x(position.x - bounds.left()))
+        self.from_display(line.closest_index_for_x(position.x - bounds.left() + self.scroll_x))
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -553,11 +617,12 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(self.to_display(range.start)),
+                bounds.left() + last_layout.x_for_index(self.to_display(range.start))
+                    - self.scroll_x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(self.to_display(range.end)),
+                bounds.left() + last_layout.x_for_index(self.to_display(range.end)) - self.scroll_x,
                 bounds.bottom(),
             ),
         ))
@@ -586,7 +651,8 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.display_text() {
             return None;
         }
-        let utf8_index = self.from_display(last_layout.closest_index_for_x(line_point.x));
+        let utf8_index =
+            self.from_display(last_layout.closest_index_for_x(line_point.x + self.scroll_x));
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -599,6 +665,8 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
+    /// Bu çizimde kullanılan yatay kaydırma.
+    scroll_x: Pixels,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
 }
@@ -693,7 +761,24 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
+        // Yatay kaydırma: imleç kutunun içinde kalsın. Metin kısalınca (silince) boşluk
+        // kalmasın diye en fazla "metin genişliği - kutu genişliği" kadar kaydırılır.
+        let width = bounds.size.width;
         let cursor_pos = line.x_for_index(cursor);
+        let caret = px(2.);
+        let mut scroll_x = input.scroll_x;
+        if cursor_pos - scroll_x > width - caret {
+            scroll_x = cursor_pos - width + caret;
+        }
+        if cursor_pos < scroll_x {
+            scroll_x = cursor_pos;
+        }
+        scroll_x = scroll_x
+            .min((line.width() - width + caret).max(px(0.)))
+            .max(px(0.));
+        // Bundan sonraki her x, kaydırılmış başlangıca göre.
+        let bounds = Bounds::new(point(bounds.left() - scroll_x, bounds.top()), bounds.size);
+
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -725,6 +810,7 @@ impl Element for TextElement {
         };
         PrepaintState {
             line: Some(line),
+            scroll_x,
             cursor,
             selection,
         }
@@ -748,29 +834,46 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
-        let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
-
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        // Sürükleyerek seçim: fare kutudan çıksa da hareketleri al.
+        let input = self.input.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                input.update(cx, |input, cx| {
+                    if input.is_selecting {
+                        input.drag_to(event.position, window, cx);
+                    }
+                });
             }
-        }
+        });
+
+        let scroll_x = prepaint.scroll_x;
+        let line = prepaint.line.take().unwrap();
+        // Kutunun dışına taşan (kaydırılmış) metin çizilmesin.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
+            }
+            line.paint(
+                point(bounds.left() - scroll_x, bounds.top()),
+                window.line_height(),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+
+            if focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
 
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -805,7 +908,6 @@ impl Render for TextInput {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .h(px(if self.compact { 22. } else { 30. }))
             .px(px(if self.compact { 4. } else { 8. }))
             .flex()

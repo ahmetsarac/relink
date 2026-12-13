@@ -36,6 +36,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   al / yinele, NULL seçeneği (yazınca kalkar), JSON'u biçimlendir / tek satıra indir
   (anahtar sırası korunur), ⌘↵ uygular, Esc kapatır. Sorgu sonuçlarında ve anahtarsız
   tablolarda salt okunur açılır.
+- **Metin kutularında yatay kaydırma:** uzun değerde imleç hep görünür kalır; fareyle
+  sürükleyerek seçerken kenarı geçince metin o yöne kayar (fare dışarıda durdukça
+  devam eder, uzaklaştıkça hızlanır). SQL editörü ve büyük düzenleyicide aynısı dikeyde
+  ve yatayda.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki

@@ -8,6 +8,7 @@
 //! `plain()` ile düz metin editörü olur (vurgu yok); tablo hücresindeki uzun değerleri
 //! düzenleyen pencere bunu kullanır. Uzun satırlar yatay kaydırılır.
 
+use gpui::{DispatchPhase, Task};
 use std::cell::Cell;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -111,6 +112,10 @@ pub struct CodeEditor {
     /// Son çizimden kalan yerleşim: fare konumunu harfe çevirmek, imleci görünür tutmak için.
     layout: Option<EditorLayout>,
     is_selecting: bool,
+    /// Sürükleyerek seçerken fare görünen alanın dışındaysa son konumu ve kaydırmaya devam
+    /// eden zamanlayıcı.
+    drag_position: Option<Point<Pixels>>,
+    drag_task: Option<Task<()>>,
     /// Geri al / yinele için geçmiş: her biri bir düzenlemeden ÖNCEKİ durum.
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
@@ -172,6 +177,8 @@ impl CodeEditor {
             scroll: ScrollHandle::new(),
             layout: None,
             is_selecting: false,
+            drag_position: None,
+            drag_task: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit: None,
@@ -606,13 +613,76 @@ impl CodeEditor {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.drag_position = None;
+        self.drag_task = None;
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_selecting {
-            self.select_to(self.index_for_position(event.position), cx);
+    /// Sürükleyerek seçim; pencere düzeyinde dinlenir (bkz. `CodeElement::paint`), çünkü
+    /// gpui'nin `on_mouse_move`'u fare editörün dışına çıkınca çalışmaz.
+    fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let viewport = self.scroll.bounds();
+        // Görünen alanın içindeki en yakın noktayı seç; dışarısını zamanlayıcı kaydırır.
+        let inside = point(
+            position.x,
+            position
+                .y
+                .clamp(viewport.top() + px(1.), viewport.bottom() - px(1.)),
+        );
+        self.select_to(self.index_for_position(inside), cx);
+        let text_left = viewport.left() + px(GUTTER_WIDTH);
+        let outside = position.y < viewport.top()
+            || position.y > viewport.bottom()
+            || position.x < text_left
+            || position.x > viewport.right();
+        if !outside {
+            self.drag_position = None;
+            self.drag_task = None;
+            return;
         }
+        self.drag_position = Some(position);
+        if self.drag_task.is_none() {
+            self.drag_task = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(30))
+                        .await;
+                    let more = this
+                        .update_in(cx, |this, _window, cx| this.drag_tick(cx))
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Fare dışarıda beklerken seçimi görünen alanın bir adım ötesine uzatır; imleci
+    /// görünür tutan kaydırma metni o kadar kaydırır. Uzaklaştıkça hızlanır.
+    fn drag_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(position) = self.drag_position.filter(|_| self.is_selecting) else {
+            return false;
+        };
+        let viewport = self.scroll.bounds();
+        let text_left = viewport.left() + px(GUTTER_WIDTH);
+        let step = |beyond: Pixels| (beyond / 3.).clamp(px(4.), px(40.));
+        let y = if position.y < viewport.top() {
+            viewport.top() - step(viewport.top() - position.y)
+        } else if position.y > viewport.bottom() {
+            viewport.bottom() + step(position.y - viewport.bottom())
+        } else {
+            position.y
+        };
+        let x = if position.x < text_left {
+            text_left - step(text_left - position.x)
+        } else if position.x > viewport.right() {
+            viewport.right() + step(position.x - viewport.right())
+        } else {
+            position.x
+        };
+        self.select_to(self.index_for_position(point(x, y)), cx);
+        true
     }
 
     // ---- UTF-16 çevirileri (işletim sistemi konumları UTF-16 birimiyle verir) ----
@@ -842,7 +912,6 @@ impl Render for CodeEditor {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .size_full()
             .bg(theme::bg_sunken())
@@ -1061,6 +1130,18 @@ impl Element for CodeElement {
         cx: &mut App,
     ) {
         let focus_handle = self.editor.read(cx).focus_handle.clone();
+
+        // Sürükleyerek seçim: fare editörden çıksa da hareketleri al.
+        let editor = self.editor.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left) {
+                editor.update(cx, |editor, cx| {
+                    if editor.is_selecting {
+                        editor.drag_to(event.position, window, cx);
+                    }
+                });
+            }
+        });
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.editor.clone()),
