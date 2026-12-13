@@ -135,6 +135,10 @@ pub struct QueryTab {
     tx_count: usize,
     pool: Pool,
     /// Editörün yükseklikteki payı (0..1) ve sürükleniyor mu; gövdenin yeri (oran için).
+    /// Prod'da veriyi değiştiren ifadeler onay bekliyor; onaylandıysa bir sonraki başlatma
+    /// sormadan geçer.
+    pending_confirm: Option<Vec<String>>,
+    confirmed: bool,
     editor_share: f32,
     resizing: bool,
     body_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
@@ -183,6 +187,8 @@ impl QueryTab {
             tx_open: false,
             tx_count: 0,
             pool: Pool::global(cx),
+            pending_confirm: None,
+            confirmed: false,
             editor_share: 0.4,
             resizing: false,
             body_bounds: Default::default(),
@@ -297,6 +303,37 @@ impl QueryTab {
     }
 
     fn start(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
+        let writes: Vec<&String> = statements
+            .iter()
+            .filter(|sql| crate::db::is_modifying(sql))
+            .collect();
+        // Salt okunur bağlantı: veriyi değiştiren ifade hiç çalıştırılmaz.
+        if self.config.read_only && !writes.is_empty() && !matches!(self.outcome, Outcome::Running)
+        {
+            let sql = writes[0].clone();
+            let outcome = Outcome::Failed(format!(
+                "Bu bağlantı salt okunur: veriyi değiştiren ifade çalıştırılmadı.\n{}",
+                sql.lines().next().unwrap_or_default()
+            ));
+            self.results = vec![RunResult {
+                sql,
+                outcome: outcome.clone(),
+            }];
+            self.selected_result = 0;
+            self.outcome = outcome;
+            cx.notify();
+            return;
+        }
+        // Prod: önce onay (sekmede kırmızı çubuk).
+        if self.config.environment.is_production()
+            && !writes.is_empty()
+            && !std::mem::take(&mut self.confirmed)
+            && !matches!(self.outcome, Outcome::Running)
+        {
+            self.pending_confirm = Some(statements);
+            cx.notify();
+            return;
+        }
         // BEGIN yazıldıysa elle işlem moduna geç (kendi bağlantısında).
         if self.auto_commit && statements.iter().any(|sql| classify(sql) == Step::Begin) {
             self.auto_commit = false;
@@ -485,6 +522,102 @@ impl QueryTab {
             }
             cx.notify();
         }
+    }
+
+    /// Prod onay çubuğu: "Çalıştır" ya da "Vazgeç".
+    fn resolve_confirm(&mut self, run: bool, cx: &mut Context<Self>) {
+        if let Some(statements) = self.pending_confirm.take() {
+            if run {
+                self.confirmed = true;
+                self.start(statements, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_confirm(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let statements = self.pending_confirm.as_ref()?;
+        let writes: Vec<&String> = statements
+            .iter()
+            .filter(|sql| crate::db::is_modifying(sql))
+            .collect();
+        let first = writes
+            .first()
+            .and_then(|sql| sql.lines().next())
+            .unwrap_or_default()
+            .to_string();
+        let danger = theme::environment(crate::connection::Environment::Production);
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .bg(theme::deleted_row())
+                .border_b_1()
+                .border_color(danger)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(danger)
+                                .child(format!(
+                                    "PROD: {} ifade veriyi değiştirecek. Çalıştırılsın mı?",
+                                    writes.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_family(theme::DATA_FONT)
+                                .text_color(theme::text_muted())
+                                .child(first),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("confirm-run")
+                        .h(px(26.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .bg(danger)
+                        .text_color(theme::text_on_accent())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.resolve_confirm(true, cx)))
+                        .child("Evet, çalıştır"),
+                )
+                .child(
+                    div()
+                        .id("confirm-cancel")
+                        .h(px(26.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .on_click(cx.listener(|this, _, _, cx| this.resolve_confirm(false, cx)))
+                        .child("Vazgeç"),
+                ),
+        )
     }
 
     /// "Otomatik commit" anahtarı; kapalıyken işlem durumu ve Commit / Rollback.
@@ -1088,7 +1221,8 @@ impl QueryTab {
                             .size(px(13.))
                             .text_color(theme::icon_database()),
                     )
-                    .child(self.config.name.clone()),
+                    .child(self.config.name.clone())
+                    .children(crate::badge::connection_badge(&self.config)),
             )
     }
 
@@ -1153,6 +1287,7 @@ impl Render for QueryTab {
             .flex_col()
             .overflow_hidden()
             .child(self.render_toolbar(cx))
+            .children(self.render_confirm(cx))
             // Editör üstte, sonuçlar altta; aradaki çizgi sürüklenerek oran değişir.
             .child(
                 div()

@@ -1,5 +1,6 @@
 mod app_info;
 mod assets;
+mod badge;
 mod code_editor;
 mod completion;
 mod connection;
@@ -141,6 +142,8 @@ struct Tab {
     /// Tablo sekmesinde tablonun adı, sorgu sekmesinde "SQL 1" gibi.
     title: String,
     kind: TabKind,
+    /// Bağlantının ortamı: sekmenin üstünde renkli şerit.
+    environment: connection::Environment,
 }
 
 /// Ana pencerenin kök görünümü: solda sidebar, sağda sekmeler.
@@ -486,6 +489,7 @@ impl RootView {
         } else {
             format!("{schema}.{table}")
         };
+        let environment = config.environment;
         let view = cx.new(|cx| TableTab::new(connection_id, config, schema, table, cx));
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -494,6 +498,7 @@ impl RootView {
             connection_id,
             title,
             kind: TabKind::Table(view),
+            environment,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         cx.notify();
@@ -507,6 +512,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let environment = config.environment;
         let query = cx.new(|cx| QueryTab::new(connection_id, config, cx));
         query.focus_handle(cx).focus(window, cx);
         let id = self.next_tab_id;
@@ -518,6 +524,7 @@ impl RootView {
             connection_id,
             title,
             kind: TabKind::Query(query),
+            environment,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         cx.notify();
@@ -661,6 +668,18 @@ impl RootView {
                     .border_r_1()
                     .border_color(theme::line())
                     .cursor_pointer()
+                    // Ortamı olan bağlantının sekmesi: üstte renkli şerit (PROD kırmızı...).
+                    .when(tab.environment != connection::Environment::None, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(px(2.))
+                                .bg(theme::environment(tab.environment)),
+                        )
+                    })
                     .child({
                         let (path, color) = match &tab.kind {
                             TabKind::Table(_) => (assets::icon::TABLE, theme::icon_table()),

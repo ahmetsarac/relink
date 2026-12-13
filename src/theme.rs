@@ -98,6 +98,18 @@ pub fn success() -> Rgba {
     rgb(0x7fd1a8)
 }
 
+/// Ortam etiketinin rengi.
+pub fn environment(environment: crate::connection::Environment) -> Rgba {
+    use crate::connection::Environment;
+    match environment {
+        Environment::None => text_faint(),
+        Environment::Development => rgb(0x7fd1a8),
+        Environment::Test => rgb(0x5cc8e0),
+        Environment::Staging => rgb(0xf0b453),
+        Environment::Production => rgb(0xf2777a),
+    }
+}
+
 pub fn danger() -> Rgba {
     rgb(0xf2777a)
 }

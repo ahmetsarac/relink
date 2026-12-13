@@ -381,6 +381,47 @@ pub fn quote_identifier(name: &str) -> String {
 }
 
 /// Bağlantı ayarına göre doğru sürücüyü açar. Şifre gerekiyorsa Keychain'den okunur.
+/// İfade veriyi ya da şemayı değiştirir mi (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE...)?
+/// Salt okunur ve prod bağlantılarındaki koruma için. Baştaki yorumlar atlanır; `WITH`
+/// ile başlayanlarda gövdede bu sözcükler aranır.
+pub fn is_modifying(sql: &str) -> bool {
+    const WRITES: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "DROP", "ALTER", "CREATE",
+        "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT", "VACUUM", "REINDEX", "CLUSTER", "COPY",
+        "LOAD", "CALL", "DO", "REFRESH", "IMPORT", "LOCK",
+    ];
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after
+                .split_once('\n')
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after
+                .split_once("*/")
+                .map(|(_, tail)| tail)
+                .unwrap_or("")
+                .trim_start();
+        } else {
+            break;
+        }
+    }
+    let words: Vec<String> = rest
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .map(|word| word.to_uppercase())
+        .collect();
+    match words.first().map(String::as_str) {
+        Some("WITH") => words
+            .iter()
+            .any(|word| matches!(word.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")),
+        Some(first) => WRITES.contains(&first),
+        None => false,
+    }
+}
+
 /// `sql`'in `offset`'ten sonraki satırlarını getiren SQL. Sorguda zaten bir `LIMIT` varsa
 /// alt sorguya sarılır; yoksa sonuna eklenir (MySQL, alt sorgudaki `ORDER BY`'ı yok
 /// sayabildiği için mümkünse sarmıyoruz). `limit + 1`: devamı var mı diye bakmak için
@@ -476,15 +517,22 @@ pub fn connect_with_password(
                 .path
                 .as_deref()
                 .ok_or_else(|| DbError("SQLite bağlantısının dosya yolu yok".to_string()))?;
-            let driver = sqlite::SqliteDriver::open(path)?;
+            let driver = sqlite::SqliteDriver::open(path, config.read_only)?;
             Ok(Box::new(driver))
         }
         DbKind::Postgres => {
-            let driver = postgres::PostgresDriver::connect(config, password)?;
+            let mut driver = postgres::PostgresDriver::connect(config, password)?;
+            // Salt okunur bağlantı: sunucu da yazmayı reddetsin (arayüzü atlayan ifadeye karşı).
+            if config.read_only {
+                driver.execute("SET default_transaction_read_only = on", 0)?;
+            }
             Ok(Box::new(driver))
         }
         DbKind::MySql => {
-            let driver = mysql::MySqlDriver::connect(config, password)?;
+            let mut driver = mysql::MySqlDriver::connect(config, password)?;
+            if config.read_only {
+                driver.execute("SET SESSION TRANSACTION READ ONLY", 0)?;
+            }
             Ok(Box::new(driver))
         }
     }
@@ -506,5 +554,36 @@ mod paging_tests {
         );
         // "limited" gibi sözcükler LIMIT sayılmaz.
         assert!(paged_sql("select limited from t", 5, 5).ends_with("from t LIMIT 6 OFFSET 5"));
+    }
+}
+
+#[cfg(test)]
+mod modifying_tests {
+    use super::is_modifying;
+
+    #[test]
+    fn detects_writes() {
+        for sql in [
+            "insert into t values (1)",
+            "  -- not\nUPDATE t SET a = 1",
+            "/* x */ delete from t",
+            "DROP TABLE t",
+            "with x as (select 1) delete from t",
+            "create index i on t(a)",
+            "TRUNCATE t",
+        ] {
+            assert!(is_modifying(sql), "{sql}");
+        }
+        for sql in [
+            "select * from t",
+            "SELECT * FROM t FOR UPDATE",
+            "with x as (select 1) select * from x",
+            "explain select 1",
+            "show tables",
+            "-- delete\nselect 1",
+            "",
+        ] {
+            assert!(!is_modifying(sql), "{sql}");
+        }
     }
 }

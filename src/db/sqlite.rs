@@ -11,8 +11,14 @@ pub struct SqliteDriver {
 }
 
 impl SqliteDriver {
-    pub fn open(path: &str) -> Result<Self, DbError> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?; // 1) veritabanını aç
+    /// `read_only`: dosya salt okunur açılır; yazma girişimini SQLite kendisi reddeder.
+    pub fn open(path: &str, read_only: bool) -> Result<Self, DbError> {
+        let flags = if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let conn = Connection::open_with_flags(path, flags)?;
         Ok(Self { conn })
     }
 }

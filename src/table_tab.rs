@@ -71,6 +71,9 @@ pub struct TableTab {
     value_editor: Option<(Entity<ValueEditor>, usize, usize, Subscription)>,
     /// Düzenleyici kapanınca klavye odağı grid'e dönsün (bir sonraki çizimde).
     refocus_grid: bool,
+    /// Prod: kaydetmeden önce onay soruluyor / verildi.
+    confirm_save: bool,
+    save_confirmed: bool,
     mode: Mode,
     ddl: Option<Ddl>,
     ddl_task: Option<Task<()>>,
@@ -121,6 +124,8 @@ impl TableTab {
             more_task: None,
             value_editor: None,
             refocus_grid: false,
+            confirm_save: false,
+            save_confirmed: false,
             mode: Mode::Data,
             ddl: None,
             ddl_task: None,
@@ -252,7 +257,9 @@ impl TableTab {
                             })
                             .collect();
                         let key_count = columns.iter().filter(|c| c.primary_key).count();
-                        let editable = key_count > 0 && key_columns.len() == key_count;
+                        let editable = key_count > 0
+                            && key_columns.len() == key_count
+                            && !this.config.read_only;
                         this.columns = columns;
                         this.key_columns = key_columns;
                         let sorted_column = this.sort.as_ref().and_then(|(name, asc)| {
@@ -502,8 +509,15 @@ impl TableTab {
         }
     }
 
-    /// Bekleyen değişiklikleri tek bir transaction ile veritabanına yazar.
+    /// Bekleyen değişiklikleri tek bir transaction ile veritabanına yazar. Prod'da önce
+    /// onay ister (düzenleme çubuğunda).
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.config.environment.is_production() && !std::mem::take(&mut self.save_confirmed) {
+            self.confirm_save = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_save = false;
         let Some(grid) = self.grid().cloned() else {
             return;
         };
@@ -584,11 +598,13 @@ impl TableTab {
             .text_xs();
 
         if !editable {
-            bar = bar.child(
-                div()
-                    .text_color(theme::text_faint())
-                    .child("Birincil anahtarı olmayan tablo: düzenleme kapalı."),
-            );
+            bar = bar.child(div().text_color(theme::text_faint()).child(
+                if self.config.read_only {
+                    "Salt okunur bağlantı: düzenleme kapalı."
+                } else {
+                    "Birincil anahtarı olmayan tablo: düzenleme kapalı."
+                },
+            ));
         } else {
             let add = grid_for(grid);
             let null = grid_for(grid);
@@ -639,6 +655,44 @@ impl TableTab {
                 div()
                     .text_color(theme::text_faint())
                     .child("Düzenlemek için hücreye çift tıklayın"),
+            );
+        }
+        // Prod onayı: kaydetmeden önce kırmızı soru.
+        if self.confirm_save && pending > 0 {
+            let danger = theme::environment(crate::connection::Environment::Production);
+            return Some(
+                bar.child(
+                    div()
+                        .text_color(danger)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(format!("PROD: {pending} değişiklik kaydedilsin mi?")),
+                )
+                .child(
+                    toolbar_button("cancel-save", "Vazgeç").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.confirm_save = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    div()
+                        .id("confirm-save")
+                        .h(px(26.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .bg(danger)
+                        .text_color(theme::text_on_accent())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_confirmed = true;
+                            this.save(cx);
+                        }))
+                        .child("Evet, kaydet"),
+                ),
             );
         }
         if pending > 0 {

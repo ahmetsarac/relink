@@ -811,6 +811,10 @@ impl Sidebar {
                     format!("{} ({})", node.config.name, node.config.kind),
                     self.selected == Some(TreeKey::Connection(id)),
                 )
+                .when_some(
+                    crate::badge::connection_badge(&node.config),
+                    |row, badge| row.child(badge),
+                )
                 // Gecikme rozeti: "<1 ms", "12 ms"... (yeşil hızlı, sarı orta, kırmızı yavaş).
                 .when_some(node.latency, |row, latency| {
                     let ms = latency.as_secs_f64() * 1000.;

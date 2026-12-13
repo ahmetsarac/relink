@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
-use crate::connection::{ConnectionConfig, DbKind, SshTunnel, SslMode};
+use crate::connection::{ConnectionConfig, DbKind, Environment, SshTunnel, SslMode};
 use crate::db::{self, QueryOutcome};
 use crate::secrets;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -66,6 +66,8 @@ pub struct NewConnectionDialog {
     test: TestState,
     test_task: Option<Task<()>>,
     ssl_mode: SslMode,
+    environment: Environment,
+    read_only: bool,
     // SSH tüneli (isteğe bağlı)
     ssh_enabled: bool,
     ssh_host_input: Entity<TextInput>,
@@ -153,6 +155,8 @@ impl NewConnectionDialog {
             test: TestState::Idle,
             test_task: None,
             ssl_mode: config.ssl_mode,
+            environment: config.environment,
+            read_only: config.read_only,
             ssh_enabled: config.ssh.is_some(),
             ssh_host_input: cx.new(|cx| {
                 TextInput::new("bastion.ornek.com ya da ~/.ssh/config adı", cx)
@@ -275,6 +279,13 @@ impl NewConnectionDialog {
 
     /// Formu okur ve kontrol eder. Hata varsa kullanıcıya gösterilecek mesajı döndürür.
     fn read_form(&self, cx: &Context<Self>) -> Result<FormValues, String> {
+        let mut values = self.read_fields(cx)?;
+        values.config.environment = self.environment;
+        values.config.read_only = self.read_only;
+        Ok(values)
+    }
+
+    fn read_fields(&self, cx: &Context<Self>) -> Result<FormValues, String> {
         let read = |input: &Entity<TextInput>| input.read(cx).text().trim().to_string();
         let name = read(&self.name_input);
         if name.is_empty() {
@@ -524,12 +535,119 @@ impl NewConnectionDialog {
         .detach();
     }
 
+    /// Ortam etiketi seçimi ve "Salt okunur" (iki formda da).
+    fn render_environment(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.environment;
+        let read_only = self.read_only;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded_md()
+                    .bg(theme::bg_sunken())
+                    .border_1()
+                    .border_color(theme::line())
+                    .children(
+                        Environment::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, environment)| {
+                                let selected = environment == current;
+                                let color = theme::environment(environment);
+                                div()
+                                    .id(("environment", ix))
+                                    .flex_1()
+                                    .h(px(24.))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .when(selected, |option| {
+                                        option
+                                            .bg(theme::bg_raised())
+                                            .text_color(theme::text())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .when(!selected, |option| {
+                                        option
+                                            .text_color(theme::text_muted())
+                                            .hover(|style| style.bg(theme::hover()))
+                                    })
+                                    .when(environment != Environment::None, |option| {
+                                        option.child(div().size(px(7.)).rounded_full().bg(color))
+                                    })
+                                    .child(environment.label())
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.environment = environment;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("read-only")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.read_only = !this.read_only;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if read_only {
+                                theme::accent()
+                            } else {
+                                theme::line_strong()
+                            })
+                            .when(read_only, |check| check.bg(theme::accent()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_on_accent())
+                            .when(read_only, |check| check.child("✓")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Salt okunur (veriyi değiştiren ifadeler çalışmaz)"),
+                    ),
+            )
+            .when(current.is_production() && !read_only, |section| {
+                section.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_faint())
+                        .child("Prod: veriyi değiştiren ifadelerden önce onay istenir."),
+                )
+            })
+    }
+
     fn render_sqlite_form(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
             .gap_4()
             .child(field("Ad", self.name_input.clone()))
+            .child(field("Ortam", self.render_environment(cx)))
             .child(field(
                 "Veritabanı dosyası",
                 div()
@@ -608,6 +726,7 @@ impl NewConnectionDialog {
             .flex_col()
             .gap_4()
             .child(field("Ad", self.name_input.clone()))
+            .child(field("Ortam", self.render_environment(cx)))
             .child(
                 div()
                     .flex()

@@ -78,6 +78,63 @@ impl SslMode {
     }
 }
 
+/// Bağlantının ortamı: renkli bir etiketle her yerde gösterilir. Prod'da veriyi
+/// değiştiren ifadeler çalışmadan önce onay istenir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Environment {
+    #[default]
+    None,
+    Development,
+    Test,
+    Staging,
+    Production,
+}
+
+impl Environment {
+    pub const ALL: [Environment; 5] = [
+        Environment::None,
+        Environment::Development,
+        Environment::Test,
+        Environment::Staging,
+        Environment::Production,
+    ];
+
+    /// Formdaki ad.
+    pub fn label(self) -> &'static str {
+        match self {
+            Environment::None => "Yok",
+            Environment::Development => "Geliştirme",
+            Environment::Test => "Test",
+            Environment::Staging => "Staging",
+            Environment::Production => "Prod",
+        }
+    }
+
+    /// Etiketin kısa yazısı; ortam yoksa `None`.
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Environment::None => None,
+            Environment::Development => Some("DEV"),
+            Environment::Test => Some("TEST"),
+            Environment::Staging => Some("STAGING"),
+            Environment::Production => Some("PROD"),
+        }
+    }
+
+    pub fn is_production(self) -> bool {
+        self == Environment::Production
+    }
+}
+
+fn is_default_environment(environment: &Environment) -> bool {
+    *environment == Environment::None
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn is_default_ssl(mode: &SslMode) -> bool {
     *mode == SslMode::default()
 }
@@ -96,6 +153,12 @@ pub struct ConnectionConfig {
     pub uid: String,
     pub name: String,
     pub kind: DbKind,
+    /// Ortam etiketi (DEV, TEST, STAGING, PROD).
+    #[serde(default, skip_serializing_if = "is_default_environment")]
+    pub environment: Environment,
+    /// Salt okunur: veriyi değiştiren ifadeler çalıştırılmaz, tablo düzenlenemez.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
