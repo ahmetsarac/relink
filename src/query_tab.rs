@@ -838,11 +838,32 @@ impl QueryTab {
                             div()
                                 .flex()
                                 .flex_row()
+                                .items_center()
                                 .justify_between()
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .child(format!("Sorgu geçmişi ({total})"))
-                                .child(div().text_color(theme::text_faint()).child("⌘Y kapat")),
+                                // Kapat düğmesi (klavyeden ⌘Y ya da Esc).
+                                .child(
+                                    div()
+                                        .id("close-history")
+                                        .size(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .text_sm()
+                                        .text_color(theme::text_muted())
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style.bg(theme::hover()).text_color(theme::text())
+                                        })
+                                        .tooltip(crate::tooltip::text_tooltip("Kapat (⌘Y, Esc)"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_history(window, cx)
+                                        }))
+                                        .child("×"),
+                                ),
                         )
                         .child(panel.filter.clone()),
                 )

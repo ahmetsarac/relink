@@ -233,7 +233,11 @@ impl TableTab {
             this.update(cx, |this, cx| {
                 this.last_run = Some((elapsed, sql));
                 // "Durduruluyor..." mesajı yükleme bitince kalkar.
-                if this.notice.as_ref().is_some_and(|(text, _)| text == "Durduruluyor...") {
+                if this
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(text, _)| text == "Durduruluyor...")
+                {
                     this.notice = None;
                 }
                 this.state = match result {
