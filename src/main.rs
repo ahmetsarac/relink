@@ -181,6 +181,21 @@ impl RootView {
                     this.open_dialog(Some((*id, config.clone())), cx)
                 }
                 SidebarEvent::ConnectionRemoved { id } => this.close_connection_tabs(*id, cx),
+                SidebarEvent::DefinitionRequested {
+                    connection_id,
+                    config,
+                    schema,
+                    name,
+                    kind,
+                } => this.open_definition(
+                    *connection_id,
+                    config.clone(),
+                    schema.clone(),
+                    name.clone(),
+                    *kind,
+                    window,
+                    cx,
+                ),
                 SidebarEvent::TableSelected {
                     connection_id,
                     config,
@@ -564,6 +579,46 @@ impl RootView {
             other => other,
         };
         cx.notify();
+    }
+
+    /// Bir nesnenin tanımını (CREATE ...) arka planda getirip yeni bir SQL sekmesinde açar.
+    fn open_definition(
+        &mut self,
+        connection_id: usize,
+        config: ConnectionConfig,
+        schema: String,
+        name: String,
+        kind: db::ObjectKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pool = db::pool::Pool::global(cx);
+        let query_config = config.clone();
+        let (query_schema, query_name) = (schema.clone(), name.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(connection_id, &query_config, |driver| {
+                        driver.object_definition(&query_schema, &query_name, kind)
+                    })
+                })
+                .await;
+            let text = match result {
+                Ok(text) => text,
+                Err(error) => format!("-- {name} tanımı okunamadı: {error}"),
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.open_query(connection_id, config, window, cx);
+                if let Some(tab) = this.tabs.last_mut() {
+                    tab.title = name.clone();
+                    if let TabKind::Query(view) = &tab.kind {
+                        view.update(cx, |view, cx| view.restore_text(&text, cx));
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn close_connection_tabs(&mut self, connection_id: usize, cx: &mut Context<Self>) {

@@ -37,13 +37,15 @@ enum TableSection {
     Columns,
     Indexes,
     ForeignKeys,
+    Constraints,
 }
 
 impl TableSection {
-    const ALL: [TableSection; 3] = [
+    const ALL: [TableSection; 4] = [
         TableSection::Columns,
         TableSection::Indexes,
         TableSection::ForeignKeys,
+        TableSection::Constraints,
     ];
 
     fn label(self) -> &'static str {
@@ -51,6 +53,7 @@ impl TableSection {
             TableSection::Columns => "Columns",
             TableSection::Indexes => "Indexes",
             TableSection::ForeignKeys => "Foreign Keys",
+            TableSection::Constraints => "Constraints",
         }
     }
 }
@@ -95,12 +98,14 @@ struct SchemaNode {
 }
 
 impl SchemaNode {
-    fn new(name: String) -> Self {
+    /// `kinds`: bu veritabanında hangi klasörler var (sürücü söyler).
+    fn new(name: String, kinds: &[ObjectKind]) -> Self {
         Self {
             name,
             expanded: false,
-            folders: ObjectKind::ALL
-                .into_iter()
+            folders: kinds
+                .iter()
+                .copied()
                 .map(|kind| FolderNode {
                     kind,
                     expanded: false,
@@ -184,6 +189,14 @@ pub enum SidebarEvent {
     EditConnectionRequested {
         id: usize,
         config: ConnectionConfig,
+    },
+    /// Fonksiyon / sequence / tip / index / trigger tanımını bir SQL sekmesinde göster.
+    DefinitionRequested {
+        connection_id: usize,
+        config: ConnectionConfig,
+        schema: String,
+        name: String,
+        kind: ObjectKind,
     },
 }
 
@@ -423,8 +436,33 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(TreeKey::Item(id, sx, kind, ix));
-        // Şimdilik yalnızca tablolar veri gösteriyor.
-        if kind == ObjectKind::Table {
+        if !kind.has_data() {
+            // Veri yok: tanımını (CREATE ...) bir SQL sekmesinde göster.
+            let Some(config) = self.node_mut(id).map(|node| node.config.clone()) else {
+                return;
+            };
+            let Some(schema) = self.schema_at(id, sx) else {
+                return;
+            };
+            let schema_name = schema.name.clone();
+            let name = schema
+                .folders
+                .iter()
+                .find(|folder| folder.kind == kind)
+                .and_then(|folder| match &folder.items {
+                    LoadState::Loaded(items) => items.get(ix).map(|item| item.name.clone()),
+                    _ => None,
+                });
+            if let Some(name) = name {
+                cx.emit(SidebarEvent::DefinitionRequested {
+                    connection_id: id,
+                    config,
+                    schema: schema_name,
+                    name,
+                    kind,
+                });
+            }
+        } else {
             let Some(config) = self.node_mut(id).map(|node| node.config.clone()) else {
                 return;
             };
@@ -553,13 +591,14 @@ impl Sidebar {
                 .background_spawn(async move {
                     pool.run(id, &config, |driver| {
                         let schemas = driver.list_schemas()?;
+                        let kinds = driver.object_kinds();
                         // Gecikmeyi ölç: bağlantı açıkken tek bir küçük sorgunun süresi.
                         let started = std::time::Instant::now();
                         let latency = driver
                             .execute("SELECT 1", 1)
                             .ok()
                             .map(|_| started.elapsed());
-                        Ok((schemas, latency))
+                        Ok((schemas, latency, kinds))
                     })
                 })
                 .await;
@@ -570,10 +609,12 @@ impl Sidebar {
                 if let Some(node) = this.node_mut(id) {
                     let restore = node.restore.take();
                     node.schemas = match result {
-                        Ok((names, latency)) => {
+                        Ok((names, latency, kinds)) => {
                             node.latency = latency;
-                            let mut schemas: Vec<SchemaNode> =
-                                names.into_iter().map(SchemaNode::new).collect();
+                            let mut schemas: Vec<SchemaNode> = names
+                                .into_iter()
+                                .map(|name| SchemaNode::new(name, &kinds))
+                                .collect();
                             // Tek şema varsa (SQLite'ta genelde `main`) kullanıcı bir tık daha
                             // atmasın: kendiliğinden açık gelsin.
                             if let [only] = schemas.as_mut_slice() {
@@ -869,6 +910,9 @@ impl Sidebar {
                         if !column.nullable && !column.primary_key {
                             detail.push_str(", not null");
                         }
+                        if let Some(default) = &column.default {
+                            detail.push_str(&format!(" = {default}"));
+                        }
                         (icon, column.name.clone(), detail)
                     })
                     .collect(),
@@ -896,6 +940,17 @@ impl Sidebar {
                             (icon::LINK, theme::icon_view()),
                             key.name.clone(),
                             format!("{} → {}", key.columns, key.references),
+                        )
+                    })
+                    .collect(),
+                TableSection::Constraints => details
+                    .constraints
+                    .iter()
+                    .map(|constraint| {
+                        (
+                            (icon::INDEX, theme::accent()),
+                            constraint.name.clone(),
+                            format!("{} {}", constraint.kind, constraint.definition),
                         )
                     })
                     .collect(),
@@ -1037,7 +1092,12 @@ impl Sidebar {
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                                 if !is_table {
-                                    this.click_item(id, sx, kind, ix, cx);
+                                    // Tek tık seçer; çift tık açar (görünüm: veri, diğerleri: tanım).
+                                    this.selected = Some(TreeKey::Item(id, sx, kind, ix));
+                                    if event.click_count() >= 2 {
+                                        this.click_item(id, sx, kind, ix, cx);
+                                    }
+                                    cx.notify();
                                 } else if event.click_count() >= 2 {
                                     // Çift tık: tablonun verisini sekmede aç. İlk tık yapıyı
                                     // açıp kapamıştı; onu geri alıyoruz ki yalnızca sekme açılsın.
@@ -1267,6 +1327,9 @@ fn item_icon(kind: ObjectKind) -> (&'static str, Rgba) {
         ObjectKind::View => (icon::VIEW, theme::icon_view()),
         ObjectKind::Index => (icon::INDEX, theme::icon_index()),
         ObjectKind::Trigger => (icon::TRIGGER, theme::icon_trigger()),
+        ObjectKind::Sequence => (icon::INDEX, theme::syntax_number()),
+        ObjectKind::Function => (icon::QUERY, theme::syntax_keyword()),
+        ObjectKind::DataType => (icon::COLUMN, theme::icon_schema()),
     }
 }
 

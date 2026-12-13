@@ -77,6 +77,17 @@ pub struct TableDetails {
     pub columns: Vec<ColumnInfo>,
     pub indexes: Vec<IndexInfo>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
+    /// CHECK, UNIQUE (ve Postgres'te EXCLUDE) kısıtları.
+    pub constraints: Vec<ConstraintInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstraintInfo {
+    pub name: String,
+    /// "CHECK", "UNIQUE", "EXCLUDE".
+    pub kind: String,
+    /// Kısıtın tanımı: `(price >= 0)`, `(email)`.
+    pub definition: String,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +97,8 @@ pub struct ColumnInfo {
     pub data_type: String,
     pub nullable: bool,
     pub primary_key: bool,
+    /// Varsayılan değer ifadesi (`now()`, `0`, `'yeni'`...).
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,11 +217,14 @@ pub enum ObjectKind {
     View,
     Index,
     Trigger,
+    Sequence,
+    Function,
+    DataType,
 }
 
 impl ObjectKind {
-    /// Ağaçta bu sırayla gösterilir.
-    pub const ALL: [ObjectKind; 4] = [
+    /// Her veritabanında olan klasörler, ağaçtaki sırayla.
+    pub const COMMON: [ObjectKind; 4] = [
         ObjectKind::Table,
         ObjectKind::View,
         ObjectKind::Index,
@@ -222,7 +238,15 @@ impl ObjectKind {
             ObjectKind::View => "Views",
             ObjectKind::Index => "Indexes",
             ObjectKind::Trigger => "Triggers",
+            ObjectKind::Sequence => "Sequences",
+            ObjectKind::Function => "Functions",
+            ObjectKind::DataType => "Data Types",
         }
+    }
+
+    /// Veri sekmesinde açılabilir mi (SELECT * yapılabilir)?
+    pub fn has_data(self) -> bool {
+        matches!(self, ObjectKind::Table | ObjectKind::View)
     }
 }
 
@@ -234,6 +258,28 @@ pub trait DbDriver: Send {
 
     /// Bir şemadaki, verilen türdeki nesnelerin adlarını (alfabetik) döndürür.
     fn list_objects(&mut self, schema: &str, kind: ObjectKind) -> Result<Vec<String>, DbError>;
+
+    /// Bu veritabanında ağaçta hangi klasörler var (sırayla).
+    fn object_kinds(&self) -> Vec<ObjectKind> {
+        ObjectKind::COMMON.to_vec()
+    }
+
+    /// Bir nesnenin tanımı (CREATE ...): fonksiyon gövdesi, sequence, tip, index, trigger.
+    /// Tablo ve görünüm için `table_ddl`.
+    fn object_definition(
+        &mut self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Result<String, DbError> {
+        match kind {
+            ObjectKind::Table | ObjectKind::View => self.table_ddl(schema, name),
+            _ => Err(DbError(format!(
+                "{} tanımı bu veritabanında gösterilemiyor",
+                kind.label()
+            ))),
+        }
+    }
 
     /// Bir tablonun sütunları, index'leri ve yabancı anahtarları.
     fn describe_table(&mut self, schema: &str, table: &str) -> Result<TableDetails, DbError>;

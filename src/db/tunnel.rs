@@ -208,6 +208,17 @@ impl DbDriver for TunneledDriver {
     fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
         self.inner.table_ddl(schema, table)
     }
+    fn object_kinds(&self) -> Vec<ObjectKind> {
+        self.inner.object_kinds()
+    }
+    fn object_definition(
+        &mut self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Result<String, DbError> {
+        self.inner.object_definition(schema, name, kind)
+    }
     fn canceler(&self) -> Option<Arc<dyn Canceler>> {
         self.inner.canceler()
     }

@@ -13,8 +13,9 @@ use postgres::{CancelToken, Client, Config, NoTls, Row};
 use postgres_native_tls::MakeTlsConnector;
 
 use super::{
-    ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
-    QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row, quote_identifier,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
+    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+    quote_identifier,
 };
 use crate::connection::{ConnectionConfig, SslMode};
 
@@ -145,6 +146,165 @@ impl DbDriver for PostgresDriver {
             token: self.client.cancel_token(),
             ssl_mode: self.ssl_mode,
         }))
+    }
+
+    fn object_kinds(&self) -> Vec<ObjectKind> {
+        let mut kinds = ObjectKind::COMMON.to_vec();
+        kinds.extend([
+            ObjectKind::Sequence,
+            ObjectKind::Function,
+            ObjectKind::DataType,
+        ]);
+        kinds
+    }
+
+    fn object_definition(
+        &mut self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Result<String, DbError> {
+        let qualified = format!("{}.{}", pg_ident(schema), pg_ident(name));
+        let not_found = || DbError(format!("{name} bulunamadı"));
+        match kind {
+            ObjectKind::Table | ObjectKind::View => self.table_ddl(schema, name),
+            ObjectKind::Index => {
+                let row = self.client.query_opt(
+                    "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 AND indexname = $2",
+                    &[&schema, &name],
+                )?;
+                row.map(|row| format!("{};", row.get::<_, String>(0)))
+                    .ok_or_else(not_found)
+            }
+            ObjectKind::Trigger => {
+                let rows = self.client.query(
+                    "SELECT pg_get_triggerdef(t.oid, true) FROM pg_trigger t \
+                     JOIN pg_class c ON c.oid = t.tgrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND t.tgname = $2 AND NOT t.tgisinternal",
+                    &[&schema, &name],
+                )?;
+                let defs: Vec<String> = rows
+                    .iter()
+                    .map(|row| format!("{};", row.get::<_, String>(0)))
+                    .collect();
+                if defs.is_empty() {
+                    return Err(not_found());
+                }
+                Ok(defs.join("\n\n"))
+            }
+            ObjectKind::Function => {
+                let rows = self.client.query(
+                    "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
+                     JOIN pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind IN ('f', 'p') \
+                     ORDER BY p.oid",
+                    &[&schema, &name],
+                )?;
+                let defs: Vec<String> = rows
+                    .iter()
+                    .map(|row| format!("{};", row.get::<_, String>(0).trim_end()))
+                    .collect();
+                if defs.is_empty() {
+                    return Err(not_found());
+                }
+                Ok(defs.join("\n\n"))
+            }
+            ObjectKind::Sequence => {
+                let row = self
+                    .client
+                    .query_opt(
+                        "SELECT data_type::text, start_value, increment_by, min_value, max_value, \
+                                cache_size, cycle \
+                         FROM pg_sequences WHERE schemaname = $1 AND sequencename = $2",
+                        &[&schema, &name],
+                    )?
+                    .ok_or_else(not_found)?;
+                let data_type: String = row.get(0);
+                let (start, step, min, max, cache): (i64, i64, i64, i64, i64) =
+                    (row.get(1), row.get(2), row.get(3), row.get(4), row.get(5));
+                let cycle: bool = row.get(6);
+                Ok(format!(
+                    "CREATE SEQUENCE {qualified}\n    AS {data_type}\n    START WITH {start}\n    \
+                     INCREMENT BY {step}\n    MINVALUE {min}\n    MAXVALUE {max}\n    CACHE {cache}{};",
+                    if cycle { "\n    CYCLE" } else { "" }
+                ))
+            }
+            ObjectKind::DataType => {
+                let row = self
+                    .client
+                    .query_opt(
+                        "SELECT t.oid, t.typtype::text, format_type(t.typbasetype, t.typtypmod), \
+                                t.typnotnull, t.typdefault, t.typrelid \
+                         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                         WHERE n.nspname = $1 AND t.typname = $2",
+                        &[&schema, &name],
+                    )?
+                    .ok_or_else(not_found)?;
+                let oid: u32 = row.get(0);
+                let kind: String = row.get(1);
+                match kind.as_str() {
+                    "e" => {
+                        let labels: Vec<String> = self
+                            .client
+                            .query(
+                                "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = $1::oid \
+                                 ORDER BY enumsortorder",
+                                &[&oid],
+                            )?
+                            .iter()
+                            .map(|row| format!("'{}'", row.get::<_, String>(0).replace('\'', "''")))
+                            .collect();
+                        Ok(format!(
+                            "CREATE TYPE {qualified} AS ENUM (\n    {}\n);",
+                            labels.join(",\n    ")
+                        ))
+                    }
+                    "d" => {
+                        let base: String = row.get(2);
+                        let not_null: bool = row.get(3);
+                        let default: Option<String> = row.get(4);
+                        let checks: Vec<String> = self
+                            .client
+                            .query(
+                                "SELECT conname::text, pg_get_constraintdef(oid, true) FROM pg_constraint \
+                                 WHERE contypid = $1::oid ORDER BY conname",
+                                &[&oid],
+                            )?
+                            .iter()
+                            .map(|row| {
+                                format!("\n    CONSTRAINT {} {}", pg_ident(&row.get::<_, String>(0)), row.get::<_, String>(1))
+                            })
+                            .collect();
+                        Ok(format!(
+                            "CREATE DOMAIN {qualified} AS {base}{}{}{};",
+                            default
+                                .map(|d| format!("\n    DEFAULT {d}"))
+                                .unwrap_or_default(),
+                            if not_null { "\n    NOT NULL" } else { "" },
+                            checks.concat()
+                        ))
+                    }
+                    _ => {
+                        let relid: u32 = row.get(5);
+                        let fields: Vec<String> = self
+                            .client
+                            .query(
+                                "SELECT attname::text, format_type(atttypid, atttypmod) FROM pg_attribute \
+                                 WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
+                                &[&relid],
+                            )?
+                            .iter()
+                            .map(|row| format!("{} {}", pg_ident(&row.get::<_, String>(0)), row.get::<_, String>(1)))
+                            .collect();
+                        Ok(format!(
+                            "CREATE TYPE {qualified} AS (\n    {}\n);",
+                            fields.join(",\n    ")
+                        ))
+                    }
+                }
+            }
+        }
     }
 
     fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
@@ -310,6 +470,26 @@ impl DbDriver for PostgresDriver {
                 "SELECT DISTINCT trigger_name::text FROM information_schema.triggers \
                  WHERE trigger_schema = $1 ORDER BY 1"
             }
+            ObjectKind::Sequence => {
+                "SELECT c.relname::text FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind = 'S' ORDER BY 1"
+            }
+            // Aşırı yüklenmiş (aynı adlı) fonksiyonlar tek satır.
+            ObjectKind::Function => {
+                "SELECT DISTINCT p.proname::text FROM pg_proc p \
+                 JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1 AND p.prokind IN ('f', 'p') ORDER BY 1"
+            }
+            // Kullanıcı tipleri: enum, domain, bileşik (tablo satır tipleri hariç).
+            ObjectKind::DataType => {
+                "SELECT t.typname::text FROM pg_type t \
+                 JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 LEFT JOIN pg_class c ON c.oid = t.typrelid \
+                 WHERE n.nspname = $1 \
+                   AND (t.typtype IN ('e', 'd') OR (t.typtype = 'c' AND c.relkind = 'c')) \
+                 ORDER BY 1"
+            }
         };
         self.names(sql, Some(schema))
     }
@@ -324,10 +504,12 @@ impl DbDriver for PostgresDriver {
                         NOT a.attnotnull, \
                         EXISTS (SELECT 1 FROM pg_index i \
                                 WHERE i.indrelid = c.oid AND i.indisprimary \
-                                  AND a.attnum = ANY (i.indkey)) \
+                                  AND a.attnum = ANY (i.indkey)), \
+                        pg_get_expr(d.adbin, d.adrelid) \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                  WHERE n.nspname = $1 AND c.relname = $2 \
                    AND a.attnum > 0 AND NOT a.attisdropped \
                  ORDER BY a.attnum",
@@ -339,6 +521,7 @@ impl DbDriver for PostgresDriver {
                 data_type: row.get(1),
                 nullable: row.get(2),
                 primary_key: row.get(3),
+                default: row.get(4),
             })
             .collect();
 
@@ -396,10 +579,44 @@ impl DbDriver for PostgresDriver {
             })
             .collect();
 
+        let constraints = self
+            .client
+            .query(
+                "SELECT con.conname::text, con.contype::text, pg_get_constraintdef(con.oid, true) \
+                 FROM pg_constraint con \
+                 JOIN pg_class c ON c.oid = con.conrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND con.contype IN ('c', 'u', 'x') \
+                 ORDER BY con.contype, con.conname",
+                &[&schema, &table],
+            )?
+            .iter()
+            .map(|row| {
+                let kind: String = row.get(1);
+                let definition: String = row.get(2);
+                ConstraintInfo {
+                    name: row.get(0),
+                    kind: match kind.as_str() {
+                        "c" => "CHECK",
+                        "u" => "UNIQUE",
+                        _ => "EXCLUDE",
+                    }
+                    .into(),
+                    // "CHECK ((price >= 0))" → "(price >= 0)": tür ayrı gösteriliyor.
+                    definition: definition
+                        .strip_prefix("CHECK ")
+                        .or_else(|| definition.strip_prefix("UNIQUE "))
+                        .unwrap_or(&definition)
+                        .to_string(),
+                }
+            })
+            .collect();
+
         Ok(TableDetails {
             columns,
             indexes,
             foreign_keys,
+            constraints,
         })
     }
 

@@ -93,6 +93,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   renklenir, uzun satırlarda altta yatay konum çubuğu görünür. Bağlantı penceresinde Enter
   kaydeder, Esc kapatır, Tab/⇧Tab alanlar arasında gezer. Tüm metin kutularında ⌘Z / ⇧⌘Z.
   Bağlantı satırında gecikme rozeti (`<1 ms`, `12 ms`).
+- **Ağaçta daha fazla nesne:** tablo yapısında Constraints bölümü (CHECK, UNIQUE, EXCLUDE) ve
+  sütunların varsayılan değerleri. Postgres'te Sequences, Functions, Data Types (enum,
+  domain, bileşik) klasörleri; MySQL'de Functions (fonksiyon ve prosedürler). Görünümler
+  çift tıkla veri sekmesinde açılır; fonksiyon, sequence, tip, index ve trigger'a çift
+  tıklayınca tanımı (CREATE ...) yeni bir SQL sekmesinde açılır.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -116,8 +121,6 @@ Hepsi tamamlandı (yukarıda "Hazır olanlar").
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;
   bir tablonun sütunlarını tek seferde `*` yerine yazmak.
 - [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
-- [ ] Postgres'e özgü klasörler: Sequences, Functions, Data Types.
-- [ ] Constraints bölümü (CHECK, UNIQUE) ve sütunların varsayılan değerleri.
 - [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
 - [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
 - [ ] Projeye **LICENSE** dosyası eklemek.

@@ -1,6 +1,6 @@
 use super::{
-    ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
-    QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
+    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
@@ -30,6 +30,32 @@ impl super::Canceler for SqliteCanceler {
 impl DbDriver for SqliteDriver {
     fn canceler(&self) -> Option<Arc<dyn super::Canceler>> {
         Some(Arc::new(SqliteCanceler(self.conn.get_interrupt_handle())))
+    }
+
+    fn object_definition(
+        &mut self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Result<String, DbError> {
+        if kind.has_data() {
+            return self.table_ddl(schema, name);
+        }
+        // Index ve trigger'ların oluşturma SQL'i de sqlite_master'da.
+        let sql: Option<String> = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT sql FROM {}.sqlite_master WHERE name = ?1",
+                    super::quote_identifier(schema)
+                ),
+                [name],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        sql.map(|sql| format!("{};", sql.trim_end_matches(';')))
+            .ok_or_else(|| DbError(format!("{name} tanımı yok (otomatik oluşturulmuş olabilir)")))
     }
 
     fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
@@ -95,6 +121,10 @@ impl DbDriver for SqliteDriver {
             ObjectKind::View => "view",
             ObjectKind::Index => "index",
             ObjectKind::Trigger => "trigger",
+            // SQLite'ta bunlar yok.
+            ObjectKind::Sequence | ObjectKind::Function | ObjectKind::DataType => {
+                return Ok(Vec::new());
+            }
         };
         // `sqlite_` ile başlayanlar SQLite'ın kendi iç nesneleri (örn. sqlite_autoindex_...).
         // `_` LIKE'ta "herhangi bir karakter" demek; ESCAPE ile düz alt çizgi olarak arıyoruz.
@@ -116,7 +146,7 @@ impl DbDriver for SqliteDriver {
         // sağlar, böylece tablo adını `?1` parametresiyle güvenle verebiliriz. İkinci
         // argüman şemadır (main ya da ATTACH edilmiş bir veritabanı).
         let mut stmt = self.conn.prepare(
-            "SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1, ?2) ORDER BY cid",
+            "SELECT name, type, \"notnull\", pk, dflt_value FROM pragma_table_info(?1, ?2) ORDER BY cid",
         )?;
         let columns = stmt
             .query_map([table, schema], |row| {
@@ -131,6 +161,7 @@ impl DbDriver for SqliteDriver {
                     },
                     nullable: row.get::<_, i64>(2)? == 0,
                     primary_key: row.get::<_, i64>(3)? > 0,
+                    default: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -174,10 +205,56 @@ impl DbDriver for SqliteDriver {
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
+        // UNIQUE kısıtları SQLite'ta otomatik index olarak tutulur (origin = 'u');
+        // CHECK'ler yalnızca CREATE TABLE metninde: oradan ayıklıyoruz.
+        let mut constraints: Vec<ConstraintInfo> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT il.name, \
+                        (SELECT group_concat(ii.name, ', ') FROM pragma_index_info(il.name, ?2) ii) \
+                 FROM pragma_index_list(?1, ?2) il WHERE il.origin = 'u' ORDER BY il.seq",
+            )?;
+            stmt.query_map([table, schema], |row| {
+                Ok(ConstraintInfo {
+                    name: row.get(0)?,
+                    kind: "UNIQUE".into(),
+                    definition: format!(
+                        "({})",
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default()
+                    ),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let create: Option<String> = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT sql FROM {}.sqlite_master WHERE type = 'table' AND name = ?1",
+                    super::quote_identifier(schema)
+                ),
+                [table],
+                |row| row.get(0),
+            )
+            .ok();
+        for (ix, check) in create
+            .as_deref()
+            .map(check_clauses)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            constraints.push(ConstraintInfo {
+                name: check.0.unwrap_or_else(|| format!("check_{}", ix + 1)),
+                kind: "CHECK".into(),
+                definition: check.1,
+            });
+        }
+
         Ok(TableDetails {
             columns,
             indexes,
             foreign_keys,
+            constraints,
         })
     }
 
@@ -260,4 +337,52 @@ fn to_value(value: ValueRef<'_>) -> Value {
         ValueRef::Text(bytes) => Value::Text(String::from_utf8_lossy(bytes).into_owned()),
         ValueRef::Blob(bytes) => Value::Blob(bytes.to_vec()),
     }
+}
+
+/// CREATE TABLE metnindeki `CHECK (...)` ifadeleri: (varsa `CONSTRAINT ad`, ifade).
+fn check_clauses(sql: &str) -> Vec<(Option<String>, String)> {
+    let upper = sql.to_uppercase();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = upper[from..].find("CHECK") {
+        let start = from + at;
+        from = start + 5;
+        // Sözcük olarak CHECK mi (örn. "RECHECK" değil)?
+        let before_ok = start == 0 || !upper.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let rest = sql[start + 5..].trim_start();
+        if !before_ok || !rest.starts_with('(') {
+            continue;
+        }
+        let open = sql.len() - rest.len();
+        let mut depth = 0;
+        let mut end = None;
+        for (ix, ch) in sql[open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + ix + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        // Hemen önünde "CONSTRAINT ad" var mı?
+        let head = sql[..start].trim_end();
+        let name = head
+            .rsplit_once(char::is_whitespace)
+            .and_then(|(before, word)| {
+                before
+                    .trim_end()
+                    .to_uppercase()
+                    .ends_with("CONSTRAINT")
+                    .then(|| word.trim_matches(|c| c == '"' || c == '`').to_string())
+            });
+        found.push((name, sql[open..end].to_string()));
+        from = end;
+    }
+    found
 }

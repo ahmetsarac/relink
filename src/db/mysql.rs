@@ -12,8 +12,8 @@ use mysql::prelude::{Protocol, Queryable};
 use mysql::{Column, Conn, Opts, OptsBuilder, SslOpts, TxOpts};
 
 use super::{
-    ColumnInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind, QueryOutcome,
-    QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
+    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
 };
 use crate::connection::{ConnectionConfig, SslMode};
 
@@ -141,6 +141,52 @@ impl DbDriver for MySqlDriver {
         }))
     }
 
+    fn object_kinds(&self) -> Vec<ObjectKind> {
+        let mut kinds = ObjectKind::COMMON.to_vec();
+        kinds.push(ObjectKind::Function);
+        kinds
+    }
+
+    fn object_definition(
+        &mut self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Result<String, DbError> {
+        let qualified = format!("{}.{}", self.quote(schema), self.quote(name));
+        // SHOW CREATE ... sonuçlarında tanım belli bir sütunda.
+        let (sql, column) = match kind {
+            ObjectKind::Table | ObjectKind::View => return self.table_ddl(schema, name),
+            ObjectKind::Trigger => (format!("SHOW CREATE TRIGGER {qualified}"), 2),
+            ObjectKind::Function => {
+                let routine: Option<String> = self.conn.exec_first(
+                    "SELECT routine_type FROM information_schema.routines \
+                     WHERE routine_schema = ? AND routine_name = ?",
+                    (schema, name),
+                )?;
+                let keyword = if routine.as_deref() == Some("PROCEDURE") {
+                    "PROCEDURE"
+                } else {
+                    "FUNCTION"
+                };
+                (format!("SHOW CREATE {keyword} {qualified}"), 2)
+            }
+            ObjectKind::Index => {
+                // Liste `tablo.index` gösteriyor: tablonun DDL'inde index de var.
+                let table = name.split('.').next().unwrap_or(name);
+                return self.table_ddl(schema, table);
+            }
+            ObjectKind::Sequence | ObjectKind::DataType => {
+                return Err(DbError("MySQL'de bu nesne türü yok".into()));
+            }
+        };
+        let row: Option<mysql::Row> = self.conn.query_first(sql)?;
+        let body: Option<String> =
+            row.and_then(|row| row.get::<Option<String>, usize>(column).flatten());
+        body.map(|body| format!("{body};"))
+            .ok_or_else(|| DbError(format!("{name} tanımı okunamadı (yetki gerekebilir)")))
+    }
+
     fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
         // Tablo için ikinci sütun "Create Table", görünüm için "Create View".
         let sql = format!(
@@ -194,6 +240,11 @@ impl DbDriver for MySqlDriver {
                 "SELECT trigger_name FROM information_schema.triggers \
                  WHERE trigger_schema = ? ORDER BY trigger_name"
             }
+            ObjectKind::Function => {
+                "SELECT routine_name FROM information_schema.routines \
+                 WHERE routine_schema = ? ORDER BY routine_name"
+            }
+            ObjectKind::Sequence | ObjectKind::DataType => return Ok(Vec::new()),
         };
         self.names(sql, vec![schema.to_string()])
     }
@@ -203,18 +254,19 @@ impl DbDriver for MySqlDriver {
 
         let columns = self
             .conn
-            .exec::<(String, String, String, String), _, _>(
-                "SELECT column_name, column_type, is_nullable, column_key \
+            .exec::<(String, String, String, String, Option<String>), _, _>(
+                "SELECT column_name, column_type, is_nullable, column_key, column_default \
                  FROM information_schema.columns \
                  WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
                 params(),
             )?
             .into_iter()
-            .map(|(name, data_type, nullable, key)| ColumnInfo {
+            .map(|(name, data_type, nullable, key, default)| ColumnInfo {
                 name,
                 data_type,
                 nullable: nullable == "YES",
                 primary_key: key == "PRI",
+                default,
             })
             .collect();
 
@@ -265,10 +317,43 @@ impl DbDriver for MySqlDriver {
             })
             .collect();
 
+        // UNIQUE ve CHECK kısıtları (CHECK, MySQL 8.0.16'dan beri).
+        let constraints = self
+            .conn
+            .exec::<(String, String, Option<String>, Option<String>), _, _>(
+                "SELECT tc.constraint_name, tc.constraint_type, cc.check_clause, \
+                        GROUP_CONCAT(kcu.column_name ORDER BY kcu.ordinal_position SEPARATOR ', ') \
+                 FROM information_schema.table_constraints tc \
+                 LEFT JOIN information_schema.check_constraints cc \
+                   ON cc.constraint_schema = tc.constraint_schema \
+                  AND cc.constraint_name = tc.constraint_name \
+                 LEFT JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_schema = tc.constraint_schema \
+                  AND kcu.table_name = tc.table_name \
+                  AND kcu.constraint_name = tc.constraint_name \
+                 WHERE tc.table_schema = ? AND tc.table_name = ? \
+                   AND tc.constraint_type IN ('UNIQUE', 'CHECK') \
+                 GROUP BY tc.constraint_name, tc.constraint_type, cc.check_clause \
+                 ORDER BY tc.constraint_type, tc.constraint_name",
+                params(),
+            )?
+            .into_iter()
+            .map(|(name, kind, check, columns)| ConstraintInfo {
+                name,
+                definition: match (check, columns) {
+                    (Some(check), _) => check,
+                    (None, Some(columns)) => format!("({columns})"),
+                    _ => String::new(),
+                },
+                kind,
+            })
+            .collect();
+
         Ok(TableDetails {
             columns,
             indexes,
             foreign_keys,
+            constraints,
         })
     }
 
