@@ -111,6 +111,15 @@ pub struct ConnectionConfig {
     /// Şifre dosyaya YAZILMAZ; macOS Keychain'de bu anahtarla saklanır.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<String>,
+    /// Kendi sertifika otoritesi (CA), PEM dosyası: sunucu sertifikası buna göre doğrulanır.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_ca: Option<String>,
+    /// İstemci sertifikası (mTLS): PKCS#12 (.p12 / .pfx) dosyası. Şifresi Keychain'de.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl_identity: Option<String>,
+    /// Bağlanırken doldurulur (Keychain'den ya da formdan); dosyaya yazılmaz.
+    #[serde(skip)]
+    pub identity_password: Option<String>,
     /// Doluysa veritabanına bu SSH sunucusu üzerinden (tünelle) bağlanılır.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshTunnel>,

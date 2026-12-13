@@ -72,10 +72,22 @@ impl MySqlDriver {
             .tcp_connect_timeout(Some(Duration::from_secs(5)));
 
         // Postgres'teki "Tercih et" benzeri: önce şifreli dene, olmazsa şifresiz bağlan.
+        // Kendi CA'sı ve istemci sertifikası (PKCS#12) varsa ekle.
+        let ca = config.ssl_ca.clone().filter(|p| !p.is_empty());
+        let identity = config
+            .ssl_identity
+            .clone()
+            .filter(|p| !p.is_empty())
+            .map(|path| {
+                mysql::ClientIdentity::new(std::path::PathBuf::from(path))
+                    .with_password(config.identity_password.clone().unwrap_or_default())
+            });
         let tls = |verify: bool| {
             SslOpts::default()
                 .with_danger_accept_invalid_certs(!verify)
                 .with_danger_skip_domain_validation(!verify)
+                .with_root_cert_path(ca.clone().map(std::path::PathBuf::from))
+                .with_client_identity(identity.clone())
         };
         let opts: Opts = match config.ssl_mode {
             SslMode::Disable => base.into(),

@@ -21,37 +21,27 @@ use crate::connection::{ConnectionConfig, SslMode};
 
 pub struct PostgresDriver {
     client: Client,
-    ssl_mode: SslMode,
+    tls: Option<native_tls::TlsConnector>,
     /// Elle açılmış bir işlem var: sorgular kendi küçük işlemleriyle sarılmaz (sarılsaydı
     /// sarmalayıcının COMMIT'i kullanıcının işlemini erkenden onaylardı).
     in_transaction: bool,
-}
-
-/// macOS'un kendi TLS altyapısı (Security framework); OpenSSL gerekmez.
-/// `verify`: sertifika ve sunucu adı doğrulansın mı?
-fn tls_connector(verify: bool) -> Result<MakeTlsConnector, DbError> {
-    let connector = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(!verify)
-        .danger_accept_invalid_hostnames(!verify)
-        .build()
-        .map_err(|error| DbError(format!("TLS hazırlanamadı: {error}")))?;
-    Ok(MakeTlsConnector::new(connector))
 }
 
 /// Postgres'te iptal, sunucuya ayrı bir kısa bağlantıyla gönderilen "şu işlemi durdur"
 /// isteğidir. Asıl bağlantıyla aynı şifreleme ayarı kullanılır.
 struct PgCanceler {
     token: CancelToken,
-    ssl_mode: SslMode,
+    /// Asıl bağlantının TLS bağlayıcısı (yoksa şifresiz).
+    tls: Option<native_tls::TlsConnector>,
 }
 
 impl super::Canceler for PgCanceler {
     fn cancel(&self) -> Result<(), DbError> {
-        match self.ssl_mode {
-            SslMode::Disable => self.token.cancel_query(NoTls)?,
-            mode => self
+        match &self.tls {
+            None => self.token.cancel_query(NoTls)?,
+            Some(tls) => self
                 .token
-                .cancel_query(tls_connector(mode == SslMode::VerifyFull)?)?,
+                .cancel_query(MakeTlsConnector::new(tls.clone()))?,
         }
         Ok(())
     }
@@ -80,14 +70,18 @@ impl PostgresDriver {
         };
         pg.ssl_mode(pg_mode);
 
-        let client = if config.ssl_mode == SslMode::Disable {
-            pg.connect(NoTls)?
+        let tls = if config.ssl_mode == SslMode::Disable {
+            None
         } else {
-            pg.connect(tls_connector(verify)?)?
+            Some(super::native_tls_connector(config, verify)?)
+        };
+        let client = match &tls {
+            None => pg.connect(NoTls)?,
+            Some(tls) => pg.connect(MakeTlsConnector::new(tls.clone()))?,
         };
         Ok(Self {
             client,
-            ssl_mode: config.ssl_mode,
+            tls,
             in_transaction: false,
         })
     }
@@ -144,7 +138,7 @@ impl DbDriver for PostgresDriver {
     fn canceler(&self) -> Option<Arc<dyn super::Canceler>> {
         Some(Arc::new(PgCanceler {
             token: self.client.cancel_token(),
-            ssl_mode: self.ssl_mode,
+            tls: self.tls.clone(),
         }))
     }
 

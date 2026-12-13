@@ -404,7 +404,48 @@ pub fn connect(config: &ConnectionConfig) -> Result<Box<dyn DbDriver>, DbError> 
         .secret_id
         .as_deref()
         .and_then(crate::secrets::load_password);
-    connect_with_password(config, password.as_deref())
+    // İstemci sertifikasının şifresi de Keychain'de.
+    let mut config = config.clone();
+    if config.ssl_identity.is_some() && config.identity_password.is_none() {
+        config.identity_password = config
+            .secret_id
+            .as_deref()
+            .map(crate::secrets::identity_secret_id)
+            .and_then(|id| crate::secrets::load_password(&id));
+    }
+    connect_with_password(&config, password.as_deref())
+}
+
+/// TLS bağlayıcısı (Postgres için): `verify` sertifika ve sunucu adını doğrular; kendi CA'sı
+/// ve istemci sertifikası (PKCS#12) ayarlardan eklenir. macOS'un kendi TLS altyapısı.
+pub fn native_tls_connector(
+    config: &ConnectionConfig,
+    verify: bool,
+) -> Result<native_tls::TlsConnector, DbError> {
+    let mut builder = native_tls::TlsConnector::builder();
+    builder
+        .danger_accept_invalid_certs(!verify)
+        .danger_accept_invalid_hostnames(!verify);
+    if let Some(path) = config.ssl_ca.as_deref().filter(|p| !p.is_empty()) {
+        let pem = std::fs::read(path)
+            .map_err(|error| DbError(format!("CA sertifikası okunamadı ({path}): {error}")))?;
+        let certificate = native_tls::Certificate::from_pem(&pem)
+            .map_err(|error| DbError(format!("CA sertifikası PEM değil: {error}")))?;
+        builder.add_root_certificate(certificate);
+    }
+    if let Some(path) = config.ssl_identity.as_deref().filter(|p| !p.is_empty()) {
+        let der = std::fs::read(path)
+            .map_err(|error| DbError(format!("İstemci sertifikası okunamadı ({path}): {error}")))?;
+        let identity = native_tls::Identity::from_pkcs12(
+            &der,
+            config.identity_password.as_deref().unwrap_or(""),
+        )
+        .map_err(|error| DbError(format!("İstemci sertifikası açılamadı (şifre?): {error}")))?;
+        builder.identity(identity);
+    }
+    builder
+        .build()
+        .map_err(|error| DbError(format!("TLS hazırlanamadı: {error}")))
 }
 
 /// `connect` ile aynı, ama şifreyi dışarıdan alır ("Bağlantıyı test et" henüz kaydedilmemiş

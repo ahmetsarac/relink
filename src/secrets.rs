@@ -23,6 +23,11 @@ pub fn load_password(secret_id: &str) -> Option<String> {
     entry(secret_id).ok()?.get_password().ok()
 }
 
+/// İstemci sertifikasının (.p12) şifresi, bağlantının şifresinin yanında saklanır.
+pub fn identity_secret_id(secret_id: &str) -> String {
+    format!("{secret_id}.p12")
+}
+
 pub fn delete_password(secret_id: &str) {
     if let Ok(entry) = entry(secret_id) {
         // Zaten yoksa hata verir; önemi yok.

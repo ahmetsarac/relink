@@ -72,6 +72,11 @@ pub struct NewConnectionDialog {
     ssh_port_input: Entity<TextInput>,
     ssh_user_input: Entity<TextInput>,
     ssh_key_input: Entity<TextInput>,
+    // Sertifikalar (isteğe bağlı): kendi CA'sı ve istemci sertifikası.
+    certs_enabled: bool,
+    ca_input: Entity<TextInput>,
+    identity_input: Entity<TextInput>,
+    identity_password_input: Entity<TextInput>,
 }
 
 impl EventEmitter<DialogEvent> for NewConnectionDialog {}
@@ -80,6 +85,8 @@ impl EventEmitter<DialogEvent> for NewConnectionDialog {}
 struct FormValues {
     config: ConnectionConfig,
     password: String,
+    /// İstemci sertifikasının (.p12) yazılan şifresi (boşsa kayıtlı olan kalır).
+    identity_password: String,
 }
 
 impl NewConnectionDialog {
@@ -159,6 +166,23 @@ impl NewConnectionDialog {
                 TextInput::new("Boşsa ~/.ssh/config", cx)
                     .with_text(ssh.user.clone().unwrap_or_default())
             }),
+            certs_enabled: config.ssl_ca.is_some() || config.ssl_identity.is_some(),
+            ca_input: cx.new(|cx| {
+                TextInput::new("/yol/ca.pem (boşsa sistemin güvendikleri)", cx)
+                    .with_text(config.ssl_ca.clone().unwrap_or_default())
+            }),
+            identity_input: cx.new(|cx| {
+                TextInput::new("/yol/istemci.p12", cx)
+                    .with_text(config.ssl_identity.clone().unwrap_or_default())
+            }),
+            identity_password_input: cx.new(|cx| {
+                let hint = if config.ssl_identity.is_some() && config.secret_id.is_some() {
+                    "Kayıtlı şifre korunur"
+                } else {
+                    "Sertifika şifresi"
+                };
+                TextInput::new(hint, cx).masked()
+            }),
             ssh_key_input: cx.new(|cx| {
                 TextInput::new("Boşsa ssh-agent", cx)
                     .with_text(ssh.key_path.clone().unwrap_or_default())
@@ -177,6 +201,9 @@ impl NewConnectionDialog {
             dialog.ssh_port_input.clone(),
             dialog.ssh_user_input.clone(),
             dialog.ssh_key_input.clone(),
+            dialog.ca_input.clone(),
+            dialog.identity_input.clone(),
+            dialog.identity_password_input.clone(),
         ];
         dialog._subscriptions = inputs
             .iter()
@@ -270,6 +297,7 @@ impl NewConnectionDialog {
                         ..Default::default()
                     },
                     password: String::new(),
+                    identity_password: String::new(),
                 })
             }
             Some(kind @ (DbKind::Postgres | DbKind::MySql)) => {
@@ -297,8 +325,17 @@ impl NewConnectionDialog {
                         user: Some(user),
                         ssl_mode: self.ssl_mode,
                         ssh: self.read_ssh(cx)?,
+                        ssl_ca: self
+                            .certs_enabled
+                            .then(|| read(&self.ca_input))
+                            .filter(|p| !p.is_empty()),
+                        ssl_identity: self
+                            .certs_enabled
+                            .then(|| read(&self.identity_input))
+                            .filter(|p| !p.is_empty()),
                         ..Default::default()
                     },
+                    identity_password: self.identity_password_input.read(cx).text().to_string(),
                     // Şifrenin başındaki/sonundaki boşluklar şifrenin parçası olabilir: kırpma.
                     password: self.password_input.read(cx).text().to_string(),
                 })
@@ -312,6 +349,7 @@ impl NewConnectionDialog {
         let FormValues {
             mut config,
             password,
+            identity_password,
         } = match self.read_form(cx) {
             Ok(values) => values,
             Err(error) => {
@@ -337,6 +375,22 @@ impl NewConnectionDialog {
                 }
                 config.secret_id = Some(secret_id);
             }
+            // İstemci sertifikasının şifresi de Keychain'e (bağlantının anahtarının yanına).
+            if config.ssl_identity.is_some() && !identity_password.is_empty() {
+                let secret_id = config
+                    .secret_id
+                    .clone()
+                    .unwrap_or_else(secrets::new_secret_id);
+                if let Err(error) = secrets::save_password(
+                    &secrets::identity_secret_id(&secret_id),
+                    &identity_password,
+                ) {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
+                config.secret_id = Some(secret_id);
+            }
         }
 
         match self.editing {
@@ -347,13 +401,26 @@ impl NewConnectionDialog {
 
     /// Formdaki ayarlarla bağlanmayı dener (kaydetmeden).
     fn test_connection(&mut self, cx: &mut Context<Self>) {
-        let FormValues { config, password } = match self.read_form(cx) {
+        let FormValues {
+            mut config,
+            password,
+            identity_password,
+        } = match self.read_form(cx) {
             Ok(values) => values,
             Err(error) => {
                 self.test = TestState::Failed(error);
                 cx.notify();
                 return;
             }
+        };
+        // Sertifika şifresi: yazılan, yoksa kayıtlı olan.
+        config.identity_password = if identity_password.is_empty() {
+            self.existing_secret
+                .as_deref()
+                .map(secrets::identity_secret_id)
+                .and_then(|id| secrets::load_password(&id))
+        } else {
+            Some(identity_password)
         };
         // Şifre yazılmadıysa düzenlenen bağlantının kayıtlı şifresini dene.
         let password = if password.is_empty() {
@@ -559,8 +626,74 @@ impl NewConnectionDialog {
                     .child(field("Kullanıcı", self.user_input.clone()).flex_1())
                     .child(field("Şifre", self.password_input.clone()).flex_1()),
             )
+            .child(self.render_certificates(cx))
             .child(self.render_ssh(cx))
             .into_any_element()
+    }
+
+    /// "Sertifikalar" anahtarı: kendi CA'sı ve istemci sertifikası (mTLS).
+    fn render_certificates(&self, cx: &Context<Self>) -> impl IntoElement {
+        let enabled = self.certs_enabled;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .id("certs-toggle")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.certs_enabled = !this.certs_enabled;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if enabled {
+                                theme::accent()
+                            } else {
+                                theme::line_strong()
+                            })
+                            .when(enabled, |check| check.bg(theme::accent()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_on_accent())
+                            .when(enabled, |check| check.child("✓")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_muted())
+                            .child("Sertifikalar (kendi CA, istemci sertifikası)"),
+                    ),
+            )
+            .when(enabled, |section| {
+                section
+                    .child(field("CA sertifikası (PEM)", self.ca_input.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                field("İstemci sertifikası (.p12)", self.identity_input.clone())
+                                    .flex_1(),
+                            )
+                            .child(
+                                field("Sertifika şifresi", self.identity_password_input.clone())
+                                    .w(px(150.)),
+                            ),
+                    )
+            })
     }
 
     /// "SSH tüneli" anahtarı ve açıkken alanları.

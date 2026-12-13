@@ -105,6 +105,8 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   dökümü, PNG/JPEG/GIF/WebP ise görselin kendisi, "Dosyaya kaydet…". Düzenlenebilir
   tablolarda tarih/zaman sütunları takvimli düzenleyicide açılır (güne tıklamak tarihi
   değiştirir, saat kalır; "Bugün", "Şimdi").
+- **Sertifikalar (Postgres, MySQL):** bağlantı formunda "Sertifikalar": kendi CA'sı (PEM) ile
+  sunucu doğrulama, istemci sertifikası (PKCS#12 .p12) ile mTLS; sertifika şifresi Keychain'de.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -125,7 +127,6 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Faz 2 — İyileştirmeler
-- [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
 - [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
 - [ ] Projeye **LICENSE** dosyası eklemek.
 
