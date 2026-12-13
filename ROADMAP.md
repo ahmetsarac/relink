@@ -75,7 +75,7 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   parti arka planda aynı sorgunun `LIMIT/OFFSET`'li haliyle getirilip eklenir (tablo ve
   SQL sekmesi). Sorguda zaten LIMIT varsa alt sorguya sarılır.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
-  genişletme, hücre seçimi ve Cmd+C ile kopyalama var. En fazla 10.000 satır okunuyor.
+  genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
   ifadeyi çalıştırma. Sonuç ya satırlar, ya etkilenen satır sayısı, ya da hata olarak
   geliyor. Geri al / yinele (⌘Z / ⇧⌘Z): art arda yazılan harfler tek adımda geri alınır.
