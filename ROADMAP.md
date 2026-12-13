@@ -101,6 +101,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 - **Tamamlama eklemeleri:** sık SQL fonksiyonları (`count(`, `coalesce(`...), alt sorgu ve
   CTE takma adları (`FROM (SELECT ...) s` → `s.`), CTE adları tablo gibi; `SELECT *`
   sonrası ⌃Space yıldızı ifadedeki tabloların sütun listesine açar.
+- **BLOB ve tarih:** ikili hücreye çift tık (ya da ⇧↵) görüntüleyiciyi açar: boyut, hex
+  dökümü, PNG/JPEG/GIF/WebP ise görselin kendisi, "Dosyaya kaydet…". Düzenlenebilir
+  tablolarda tarih/zaman sütunları takvimli düzenleyicide açılır (güne tıklamak tarihi
+  değiştirir, saat kalır; "Bugün", "Şimdi").
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -121,7 +125,6 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Faz 2 — İyileştirmeler
-- [ ] Düzenlemede: tarih seçici; ikili (BLOB) değerleri görmek / dosyaya kaydetmek.
 - [ ] Kendi sertifika otoritesini (CA) seçmek; istemci sertifikası (mTLS).
 - [ ] **`.app` paketi, ikon ve imza** (Keychain izninin her derlemede sorulmasını da önler).
 - [ ] Projeye **LICENSE** dosyası eklemek.

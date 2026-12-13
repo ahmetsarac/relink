@@ -155,6 +155,7 @@ pub struct DataGrid {
     export_task: Option<Task<()>>,
     /// Sonraki parti yükleniyor; yükleme hatası.
     loading_more: bool,
+    temporal: Vec<bool>,
     load_more_error: Option<String>,
     focus_handle: FocusHandle,
     /// Dikey kaydırma: uniform_list'in kendi tutamacı.
@@ -211,6 +212,7 @@ impl DataGrid {
             export_quote: '"',
             export_task: None,
             loading_more: false,
+            temporal: Vec::new(),
             load_more_error: None,
             focus_handle: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
@@ -568,6 +570,20 @@ impl DataGrid {
         }
     }
 
+    /// İkili (BLOB) hücrenin baytları (bekleyen değişiklik yoksa).
+    pub fn cell_bytes(&self, row: usize, column: usize) -> Option<Vec<u8>> {
+        match self.result.rows.get(row)?.get(column)? {
+            Value::Blob(bytes) if !self.edits.contains_key(&(row, column)) => Some(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    /// Tarih/zaman sütunları: çift tık takvimli büyük düzenleyiciyi açar.
+    pub fn with_temporal_columns(mut self, temporal: Vec<bool>) -> Self {
+        self.temporal = temporal;
+        self
+    }
+
     /// Bu hücre düzenlenebilir mi (tablo düzenlenebilir, satır silinmek üzere değil)?
     pub fn can_edit(&self, row: usize) -> bool {
         self.editable && row < self.total_rows() && !self.deleted.contains(&row)
@@ -593,7 +609,7 @@ impl DataGrid {
     fn open_value_editor(&mut self, _: &OpenValueEditor, _: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(cx);
         if let Some((row, column)) = self.selected {
-            if self.cell_value(row, column).is_some() {
+            if self.cell_value(row, column).is_some() || self.cell_bytes(row, column).is_some() {
                 cx.emit(DataGridEvent::ValueEditorRequested { row, column });
             }
         }
@@ -609,11 +625,19 @@ impl DataGrid {
         cx: &mut Context<Self>,
     ) {
         let Some(value) = self.cell_value(row, column) else {
+            // İkili değer: görüntüleyicide aç.
+            if self.cell_bytes(row, column).is_some() {
+                self.commit_edit(cx);
+                self.selected = Some((row, column));
+                cx.emit(DataGridEvent::ValueEditorRequested { row, column });
+            }
             return;
         };
-        let long = value
-            .as_deref()
-            .is_some_and(|text| text.contains('\n') || text.chars().count() > LONG_VALUE);
+        let temporal = self.temporal.get(column).copied().unwrap_or(false);
+        let long = temporal
+            || value
+                .as_deref()
+                .is_some_and(|text| text.contains('\n') || text.chars().count() > LONG_VALUE);
         if long || !self.can_edit(row) {
             self.commit_edit(cx);
             self.selected = Some((row, column));

@@ -264,11 +264,25 @@ impl TableTab {
                             format!("{}.{}", this.schema, this.table)
                         };
                         let quote = this.config.kind.quote_char();
+                        // Tarih/zaman sütunları (takvimli düzenleyici için).
+                        let temporal: Vec<bool> = result
+                            .columns
+                            .iter()
+                            .map(|name| {
+                                this.columns.iter().any(|info| {
+                                    info.name == *name && {
+                                        let t = info.data_type.to_lowercase();
+                                        t.contains("date") || t.contains("time")
+                                    }
+                                })
+                            })
+                            .collect();
                         let grid = cx.new(|cx| {
                             let grid = DataGrid::new(result, truncated, cx)
                                 .sortable(sorted_column)
                                 .editable(editable)
-                                .with_export_target(export_name, quote);
+                                .with_export_target(export_name, quote)
+                                .with_temporal_columns(temporal);
                             match widths {
                                 Some(widths) => grid.with_column_widths(widths),
                                 None => grid,
@@ -431,13 +445,15 @@ impl TableTab {
         let Some(grid) = self.grid().cloned() else {
             return;
         };
-        let (value, read_only, name) = {
+        let (value, bytes, read_only, name) = {
             let grid = grid.read(cx);
-            let Some(value) = grid.cell_value(row, column) else {
-                return;
-            };
             let name = grid.column_names().get(column).cloned().unwrap_or_default();
-            (value, !grid.can_edit(row), name)
+            (
+                grid.cell_value(row, column),
+                grid.cell_bytes(row, column),
+                !grid.can_edit(row),
+                name,
+            )
         };
         let data_type = self
             .columns
@@ -445,7 +461,13 @@ impl TableTab {
             .find(|info| info.name == name)
             .map(|info| info.data_type.clone())
             .unwrap_or_default();
-        let editor = cx.new(|cx| ValueEditor::new(name, data_type, value, read_only, cx));
+        let editor = match (value, bytes) {
+            (Some(value), _) => {
+                cx.new(|cx| ValueEditor::new(name, data_type, value, read_only, cx))
+            }
+            (None, Some(bytes)) => cx.new(|cx| ValueEditor::bytes(name, data_type, bytes, cx)),
+            (None, None) => return,
+        };
         let subscription = cx.subscribe(&editor, move |this, _editor, event, cx| {
             if let ValueEditorEvent::Apply(value) = event {
                 if let Some(grid) = this.grid().cloned() {

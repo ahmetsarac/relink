@@ -904,11 +904,12 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) {
         let grid = grid.read(cx);
-        let Some(value) = grid.cell_value(row, column) else {
-            return;
-        };
         let name = grid.column_names().get(column).cloned().unwrap_or_default();
-        let viewer = cx.new(|cx| ValueEditor::new(name, String::new(), value, true, cx));
+        let viewer = match (grid.cell_value(row, column), grid.cell_bytes(row, column)) {
+            (Some(value), _) => cx.new(|cx| ValueEditor::new(name, String::new(), value, true, cx)),
+            (None, Some(bytes)) => cx.new(|cx| ValueEditor::bytes(name, String::new(), bytes, cx)),
+            (None, None) => return,
+        };
         let subscription = cx.subscribe(&viewer, |this, _viewer, _event, cx| {
             this.value_viewer = None;
             cx.notify();
