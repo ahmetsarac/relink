@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
+use crate::code_editor::CodeEditor;
 use crate::connection::ConnectionConfig;
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
@@ -21,6 +22,20 @@ use crate::db::{ColumnInfo, QueryOutcome, ROW_LIMIT, TableDetails};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::value_editor::{ValueEditor, ValueEditorEvent};
+
+/// Sekmede veri mi, tablonun DDL'i mi görünüyor.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Data,
+    Ddl,
+}
+
+/// DDL'in durumu: yükleniyor, hazır (salt okunur editörde), ya da hata.
+enum Ddl {
+    Loading,
+    Ready(Entity<CodeEditor>),
+    Failed(String),
+}
 
 enum State {
     Loading,
@@ -56,6 +71,9 @@ pub struct TableTab {
     value_editor: Option<(Entity<ValueEditor>, usize, usize, Subscription)>,
     /// Düzenleyici kapanınca klavye odağı grid'e dönsün (bir sonraki çizimde).
     refocus_grid: bool,
+    mode: Mode,
+    ddl: Option<Ddl>,
+    ddl_task: Option<Task<()>>,
 }
 
 impl TableTab {
@@ -103,6 +121,9 @@ impl TableTab {
             more_task: None,
             value_editor: None,
             refocus_grid: false,
+            mode: Mode::Data,
+            ddl: None,
+            ddl_task: None,
         };
         tab.load(cx);
         tab
@@ -294,6 +315,113 @@ impl TableTab {
             offset,
             cx,
         ));
+    }
+
+    // ---- DDL ----
+
+    fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        if mode == Mode::Ddl && !matches!(self.ddl, Some(Ddl::Ready(_)) | Some(Ddl::Loading)) {
+            self.load_ddl(cx);
+        }
+        cx.notify();
+    }
+
+    /// Tablonun oluşturma SQL'ini arka planda getirir.
+    fn load_ddl(&mut self, cx: &mut Context<Self>) {
+        let pool = Pool::global(cx);
+        let (connection_id, config) = (self.connection_id, self.config.clone());
+        let (schema, table) = (self.schema.clone(), self.table.clone());
+        self.ddl = Some(Ddl::Loading);
+        self.ddl_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(connection_id, &config, |driver| {
+                        driver.table_ddl(&schema, &table)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.ddl = Some(match result {
+                    Ok(ddl) => Ddl::Ready(cx.new(|cx| {
+                        let mut editor = CodeEditor::new(cx).read_only();
+                        editor.set_text(&ddl, 0, cx);
+                        editor
+                    })),
+                    Err(error) => Ddl::Failed(error.to_string()),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn copy_ddl(&mut self, cx: &mut Context<Self>) {
+        if let Some(Ddl::Ready(editor)) = &self.ddl {
+            let text = editor.read(cx).text().to_string();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.notice = Some(("DDL kopyalandı".to_string(), false));
+            cx.notify();
+        }
+    }
+
+    fn render_mode_switch(&self, cx: &Context<Self>) -> impl IntoElement {
+        let segment = |id: &'static str, label: &'static str, mode: Mode| {
+            let active = self.mode == mode;
+            div()
+                .id(id)
+                .h(px(24.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |segment| {
+                    segment
+                        .bg(theme::bg_raised())
+                        .text_color(theme::text())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .when(!active, |segment| {
+                    segment
+                        .text_color(theme::text_muted())
+                        .hover(|style| style.text_color(theme::text()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .p(px(2.))
+            .rounded_lg()
+            .bg(theme::bg_sunken())
+            .border_1()
+            .border_color(theme::line())
+            .child(segment("mode-data", "Veri", Mode::Data))
+            .child(segment("mode-ddl", "DDL", Mode::Ddl))
+    }
+
+    fn render_ddl(&self) -> AnyElement {
+        match &self.ddl {
+            Some(Ddl::Ready(editor)) => div()
+                .flex_1()
+                .overflow_hidden()
+                .child(editor.clone())
+                .into_any_element(),
+            Some(Ddl::Failed(error)) => div()
+                .p_3()
+                .text_color(theme::danger())
+                .child(error.clone())
+                .into_any_element(),
+            _ => div()
+                .p_3()
+                .text_color(theme::text_muted())
+                .child("DDL yükleniyor...")
+                .into_any_element(),
+        }
     }
 
     // ---- Düzenleme ----
@@ -514,8 +642,38 @@ impl TableTab {
         Some(bar)
     }
 
-    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, cx: &Context<Self>) -> AnyElement {
         let has_filter = !self.applied_filter.is_empty();
+        if self.mode == Mode::Ddl {
+            return div()
+                .h(px(40.))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .bg(theme::bg_panel())
+                .border_b_1()
+                .border_color(theme::line())
+                .child(self.render_mode_switch(cx))
+                .child(div().flex_1())
+                .children(self.notice.as_ref().map(|(text, _)| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::success())
+                        .child(text.clone())
+                }))
+                .child(
+                    toolbar_button("copy-ddl", "Kopyala")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_ddl(cx))),
+                )
+                .child(
+                    toolbar_button("reload-ddl", "Yenile")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_ddl(cx))),
+                )
+                .into_any_element();
+        }
         div()
             .h(px(40.))
             .flex_shrink_0()
@@ -527,6 +685,7 @@ impl TableTab {
             .bg(theme::bg_panel())
             .border_b_1()
             .border_color(theme::line())
+            .child(self.render_mode_switch(cx))
             .child(
                 div()
                     .text_xs()
@@ -573,6 +732,7 @@ impl TableTab {
                     .text_color(theme::text_faint())
                     .child(format!("{} ms", elapsed.as_millis()))
             }))
+            .into_any_element()
     }
 
     fn render_body(&self) -> AnyElement {
@@ -637,8 +797,11 @@ impl Render for TableTab {
             .flex_col()
             .overflow_hidden()
             .child(self.render_toolbar(cx))
-            .child(self.render_body())
-            .children(self.render_edit_bar(cx))
+            .when(self.mode == Mode::Ddl, |tab| tab.child(self.render_ddl()))
+            .when(self.mode == Mode::Data, |tab| {
+                tab.child(self.render_body())
+                    .children(self.render_edit_bar(cx))
+            })
             // Büyük düzenleyici: sekmenin üstünde, arkası karartılmış.
             .when_some(self.value_editor.as_ref(), |root, (editor, ..)| {
                 root.child(

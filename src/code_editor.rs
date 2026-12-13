@@ -142,6 +142,8 @@ pub struct CodeEditor {
     visible_width: Cell<f32>,
     /// Otomatik tamamlama için bağlantının tabloları/sütunları (sorgu sekmesi verir).
     catalog: Option<Arc<Catalog>>,
+    /// Salt okunur: seçilip kopyalanabilir ama değiştirilemez (örn. tablo DDL'i).
+    read_only: bool,
     /// Açık öneri listesi.
     completions: Option<CompletionMenu>,
 }
@@ -212,7 +214,13 @@ impl CodeEditor {
             visible_width: Cell::new(0.),
             catalog: None,
             completions: None,
+            read_only: false,
         }
+    }
+
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     /// Düz metin modu: vurgu yok, kendi boşken-ipucu.
@@ -673,6 +681,9 @@ impl CodeEditor {
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(previous) = self.undo_stack.pop() {
             self.redo_stack.push(self.snapshot());
             self.restore(previous, window, cx);
@@ -680,6 +691,9 @@ impl CodeEditor {
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.snapshot());
             self.restore(next, window, cx);
@@ -890,6 +904,9 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range| self.range_from_utf16(range))
@@ -942,6 +959,9 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range| self.range_from_utf16(range))

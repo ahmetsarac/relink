@@ -74,6 +74,10 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 - **Kaydırdıkça yükleme:** sonuçlar 10.000'lik partilerle gelir; sona 200 satır kala sonraki
   parti arka planda aynı sorgunun `LIMIT/OFFSET`'li haliyle getirilip eklenir (tablo ve
   SQL sekmesi). Sorguda zaten LIMIT varsa alt sorguya sarılır.
+- **Tablo DDL'i:** tablo sekmesinde "Veri | DDL" anahtarı. DDL salt okunur, renkli bir
+  editörde; "Kopyala" ve "Yenile". SQLite ve MySQL'de veritabanının kendi tanımı, Postgres'te
+  katalogdan kurulur (sütunlar, varsayılan/identity/üretilmiş sütunlar, kısıtlar, ayrı
+  index'ler, yorumlar); görünümler için `CREATE VIEW`.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
 - **SQL editörü:** satır numaraları, SQL vurgulama, ⌘↵ ile seçimi ya da imleçteki
@@ -90,8 +94,8 @@ hayırsa sona bırakılır ya da hiç yapılmaz.
 
 ## Kalanlar
 
-### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar (sırayla)
-1. [ ] Tablonun **DDL'ini** (`CREATE TABLE ...`) görmek ve kopyalamak.
+### Faz 1 — DBeaver'ı bırakabilmek için şart olanlar
+Hepsi tamamlandı (yukarıda "Hazır olanlar").
 
 ### Faz 2 — İyileştirmeler
 - [ ] Tamamlamada fonksiyonlar (`count`, `now()`...) ve alt sorgulardaki takma adlar;

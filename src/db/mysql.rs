@@ -141,6 +141,19 @@ impl DbDriver for MySqlDriver {
         }))
     }
 
+    fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
+        // Tablo için ikinci sütun "Create Table", görünüm için "Create View".
+        let sql = format!(
+            "SHOW CREATE TABLE {}.{}",
+            self.quote(schema),
+            self.quote(table)
+        );
+        let row: Option<mysql::Row> = self.conn.query_first(sql)?;
+        let ddl: Option<String> = row.and_then(|row| row.get(1));
+        ddl.map(|ddl| format!("{ddl};"))
+            .ok_or_else(|| DbError(format!("{table} bulunamadı")))
+    }
+
     fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
         Ok(self.conn.query(format!(
             "SELECT table_schema, table_name, column_name FROM information_schema.columns \

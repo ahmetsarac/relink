@@ -32,6 +32,27 @@ impl DbDriver for SqliteDriver {
         Some(Arc::new(SqliteCanceler(self.conn.get_interrupt_handle())))
     }
 
+    fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
+        // SQLite oluşturma SQL'ini olduğu gibi saklar: tablo, sonra index'ler ve trigger'lar.
+        let quoted = super::quote_identifier(schema);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT sql FROM {quoted}.sqlite_master \
+             WHERE tbl_name = ?1 AND sql IS NOT NULL \
+             ORDER BY type <> 'table', type <> 'view', type <> 'index', name"
+        ))?;
+        let parts = stmt
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Err(DbError(format!("{table} bulunamadı")));
+        }
+        Ok(parts
+            .iter()
+            .map(|sql| format!("{};", sql.trim_end_matches(';')))
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    }
+
     fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
         // Her tablo için `pragma_table_info` tablo-değerli fonksiyonuyla sütunlar, tek sorguda.
         let mut rows = Vec::new();

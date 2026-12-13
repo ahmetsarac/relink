@@ -196,6 +196,9 @@ impl DbDriver for TunneledDriver {
     fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError> {
         self.inner.catalog()
     }
+    fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError> {
+        self.inner.table_ddl(schema, table)
+    }
     fn canceler(&self) -> Option<Arc<dyn Canceler>> {
         self.inner.canceler()
     }

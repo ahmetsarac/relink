@@ -267,6 +267,9 @@ pub trait DbDriver: Send {
         true
     }
 
+    /// Tablonun (ya da görünümün) oluşturma SQL'i: `CREATE TABLE ...` ve index'leri.
+    fn table_ddl(&mut self, schema: &str, table: &str) -> Result<String, DbError>;
+
     /// Otomatik tamamlama için tüm tabloların (ve görünümlerin) sütunları:
     /// (şema, tablo, sütun) satırları, tablo tablo ve sütun sırasıyla. Sistem şemaları hariç.
     fn catalog(&mut self) -> Result<Vec<(String, String, String)>, DbError>;
