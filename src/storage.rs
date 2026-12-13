@@ -156,3 +156,20 @@ pub fn save_session(session: &Session) -> io::Result<()> {
         &serde_json::to_string_pretty(session)?,
     )
 }
+
+// ---- Ayarlar ----
+
+pub fn load_settings() -> crate::settings::Settings {
+    app_file("settings.json")
+        .and_then(|path| fs::read_to_string(path))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &crate::settings::Settings) -> io::Result<()> {
+    write_file(
+        &app_file("settings.json")?,
+        &serde_json::to_string_pretty(settings)?,
+    )
+}

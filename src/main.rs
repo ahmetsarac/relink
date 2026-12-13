@@ -10,6 +10,8 @@ mod export;
 mod new_connection_dialog;
 mod query_tab;
 mod secrets;
+mod settings;
+mod settings_view;
 mod sidebar;
 mod splitter;
 mod storage;
@@ -62,6 +64,7 @@ actions!(
         GoToTab7,
         GoToTab8,
         GoToTab9,
+        OpenSettings,
     ]
 );
 
@@ -73,6 +76,7 @@ fn install_menus_and_keys(cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -98,6 +102,8 @@ fn install_menus_and_keys(cx: &mut App) {
     ]);
     cx.set_menus([
         Menu::new(APP_NAME).items([
+            MenuItem::action("Ayarlar…", OpenSettings),
+            MenuItem::separator(),
             MenuItem::action(format!("{APP_NAME}'i gizle"), Hide),
             MenuItem::action("Diğerlerini gizle", HideOthers),
             MenuItem::separator(),
@@ -132,6 +138,7 @@ struct SidebarDrag;
 enum TabKind {
     Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
+    Settings(Entity<settings_view::SettingsView>),
 }
 
 /// İçerik tarafındaki bir sekme.
@@ -184,6 +191,7 @@ impl RootView {
                     this.open_query(*id, config.clone(), window, cx)
                 }
                 SidebarEvent::AddConnectionRequested => this.open_dialog(None, cx),
+                SidebarEvent::SettingsRequested => this.open_settings(cx),
                 SidebarEvent::EditConnectionRequested { id, config } => {
                     this.open_dialog(Some((*id, config.clone())), cx)
                 }
@@ -289,20 +297,22 @@ impl RootView {
         let tabs = self
             .tabs
             .iter()
-            .map(|tab| match &tab.kind {
+            .filter_map(|tab| match &tab.kind {
                 TabKind::Table(view) => {
                     let view = view.read(cx);
-                    SavedTab::Table {
+                    Some(SavedTab::Table {
                         connection: view.config().uid.clone(),
                         schema: view.schema().to_string(),
                         table: view.table().to_string(),
-                    }
+                    })
                 }
-                TabKind::Query(view) => SavedTab::Query {
+                TabKind::Query(view) => Some(SavedTab::Query {
                     connection: view.read(cx).config().uid.clone(),
                     title: tab.title.clone(),
                     text: view.read(cx).editor_text(cx),
-                },
+                }),
+                // Ayarlar sekmesi oturuma yazılmaz.
+                TabKind::Settings(_) => None,
             })
             .collect();
         Session {
@@ -366,19 +376,46 @@ impl RootView {
 
     // ---- Menü ve kısayol eylemleri ----
 
+    /// Ayarlar sekmesini açar (zaten açıksa ona geçer).
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(tab.kind, TabKind::Settings(_)))
+        {
+            self.active_tab = Some(ix);
+        } else {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(Tab {
+                id,
+                connection_id: usize::MAX,
+                title: "Ayarlar".into(),
+                kind: TabKind::Settings(cx.new(|_| settings_view::SettingsView)),
+                environment: connection::Environment::None,
+            });
+            self.active_tab = Some(self.tabs.len() - 1);
+        }
+        cx.notify();
+    }
+
     fn new_connection(&mut self, _: &NewConnection, _: &mut Window, cx: &mut Context<Self>) {
         self.open_dialog(None, cx);
     }
 
     /// ⌘T: görünen sekmenin bağlantısında, yoksa ağaçta seçili (ya da ilk) bağlantıda.
     fn new_query(&mut self, _: &NewQuery, window: &mut Window, cx: &mut Context<Self>) {
-        let from_tab = self.active_tab.and_then(|ix| self.tabs.get(ix)).map(|tab| {
-            let config = match &tab.kind {
-                TabKind::Table(view) => view.read(cx).config().clone(),
-                TabKind::Query(view) => view.read(cx).config().clone(),
-            };
-            (tab.connection_id, config)
-        });
+        let from_tab = self
+            .active_tab
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|tab| {
+                let config = match &tab.kind {
+                    TabKind::Table(view) => view.read(cx).config().clone(),
+                    TabKind::Query(view) => view.read(cx).config().clone(),
+                    TabKind::Settings(_) => return None,
+                };
+                Some((tab.connection_id, config))
+            });
         if let Some((id, config)) = from_tab.or_else(|| self.sidebar.read(cx).current_connection())
         {
             self.open_query(id, config, window, cx);
@@ -415,7 +452,7 @@ impl RootView {
         {
             Some(TabKind::Table(view)) => view.update(cx, |view, cx| view.load(cx)),
             Some(TabKind::Query(view)) => view.update(cx, |view, cx| view.run(cx)),
-            None => {}
+            Some(TabKind::Settings(_)) | None => {}
         }
     }
 
@@ -684,6 +721,7 @@ impl RootView {
                         let (path, color) = match &tab.kind {
                             TabKind::Table(_) => (assets::icon::TABLE, theme::icon_table()),
                             TabKind::Query(_) => (assets::icon::QUERY, theme::icon_query()),
+                            TabKind::Settings(_) => (assets::icon::SETTINGS, theme::accent()),
                         };
                         svg().path(path).size(px(13.)).text_color(if active {
                             color
@@ -731,34 +769,192 @@ impl RootView {
             }))
     }
 
-    fn render_active_tab(&self) -> AnyElement {
-        let Some(tab) = self.active_tab.and_then(|ix| self.tabs.get(ix)) else {
-            return div()
-                .flex_1()
+    /// Hiç sekme yokken: karşılama ekranı (hızlı eylemler, bağlantılar, kısayollar).
+    fn render_welcome(&self, cx: &Context<Self>) -> AnyElement {
+        let action = |id: &'static str, label: &'static str, shortcut: &'static str| {
+            div()
+                .id(id)
+                .h(px(34.))
+                .px_3()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .gap_2()
-                .child(
-                    svg()
-                        .path(assets::icon::TABLE)
-                        .size(px(36.))
-                        .text_color(theme::line_strong()),
-                )
-                .child(
-                    div()
-                        .text_color(theme::text_muted())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Bir tablo açın"),
-                )
+                .justify_between()
+                .gap_6()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::line())
+                .bg(theme::bg_panel())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()).border_color(theme::line_strong()))
+                .child(label)
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme::text_faint())
-                        .child("Soldaki ağaçta bir bağlantıyı açıp tablosuna tıklayın."),
+                        .child(shortcut),
                 )
-                .into_any_element();
+        };
+        let connections = self.sidebar.read(cx).connections();
+        let shortcuts = [
+            ("⌘↵", "İmleçteki ifadeyi çalıştır"),
+            ("⇧⌘↵", "Tümünü çalıştır"),
+            ("⌘.", "Sorguyu durdur"),
+            ("⌘Y", "Sorgu geçmişi"),
+            ("⌃Space", "Tamamlama"),
+            ("⌘R", "Yenile / çalıştır"),
+            ("⌘F", "Tablo filtresine git"),
+            ("⌘B", "Kenar çubuğu"),
+            ("⇧↵", "Değeri düzenleyicide aç"),
+            ("⇧⌘C", "Başlıklarla kopyala"),
+        ];
+        div()
+            .id("welcome")
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(620.))
+                    .px_8()
+                    .py_12()
+                    .flex()
+                    .flex_col()
+                    .gap_8()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                svg()
+                                    .path(assets::icon::DATABASE)
+                                    .size(px(34.))
+                                    .text_color(theme::accent()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(APP_NAME),
+                                    )
+                                    .child(div().text_xs().text_color(theme::text_faint()).child(
+                                        format!("Sürüm {APP_VERSION} · SQLite, PostgreSQL, MySQL"),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                action("welcome-new-connection", "Yeni bağlantı", "⌘N").on_click(
+                                    cx.listener(|this, _, _, cx| this.open_dialog(None, cx)),
+                                ),
+                            )
+                            .child(
+                                action("welcome-new-query", "Yeni SQL editörü", "⌘T").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.new_query(&NewQuery, window, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                action("welcome-settings", "Ayarlar", "⌘,")
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
+                            ),
+                    )
+                    .when(!connections.is_empty(), |page| {
+                        page.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .pb_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_muted())
+                                        .child("Bağlantılar: tıklayınca SQL editörü açılır"),
+                                )
+                                .children(connections.into_iter().map(|(id, config)| {
+                                    let open = config.clone();
+                                    div()
+                                        .id(("welcome-connection", id))
+                                        .h(px(30.))
+                                        .px_2()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme::hover()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_query(id, open.clone(), window, cx)
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(assets::icon::DATABASE)
+                                                .size(px(14.))
+                                                .text_color(theme::icon_database()),
+                                        )
+                                        .child(config.name.clone())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_faint())
+                                                .child(config.kind.to_string()),
+                                        )
+                                        .children(badge::connection_badge(&config))
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child("Kısayollar"),
+                            )
+                            .children(shortcuts.into_iter().map(|(keys, what)| {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_3()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .w(px(70.))
+                                            .font_family(theme::DATA_FONT)
+                                            .text_color(theme::accent())
+                                            .child(keys),
+                                    )
+                                    .child(div().text_color(theme::text_muted()).child(what))
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_active_tab(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(tab) = self.active_tab.and_then(|ix| self.tabs.get(ix)) else {
+            return self.render_welcome(cx);
         };
         match &tab.kind {
             TabKind::Query(query) => div()
@@ -767,6 +963,11 @@ impl RootView {
                 .child(query.clone())
                 .into_any_element(),
             TabKind::Table(view) => div()
+                .flex_1()
+                .overflow_hidden()
+                .child(view.clone())
+                .into_any_element(),
+            TabKind::Settings(view) => div()
                 .flex_1()
                 .overflow_hidden()
                 .child(view.clone())
@@ -810,6 +1011,7 @@ impl Render for RootView {
             ))
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::new_connection))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| this.open_settings(cx)))
             .on_action(cx.listener(Self::new_query))
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::refresh))
@@ -840,7 +1042,7 @@ impl Render for RootView {
             .flex_col()
             .bg(theme::bg_app())
             .text_color(theme::text())
-            .text_size(px(13.))
+            .text_size(px(settings::Settings::get(cx).ui_font_size))
             .child(
                 div()
                     .flex()
@@ -873,7 +1075,7 @@ impl Render for RootView {
                             .when(!self.tabs.is_empty(), |content| {
                                 content.child(self.render_tab_bar(cx))
                             })
-                            .child(self.render_active_tab()),
+                            .child(self.render_active_tab(cx)),
                     ),
             )
             .child(
@@ -920,9 +1122,15 @@ fn main() {
             code_editor::bind_keys(cx);
             value_editor::bind_keys(cx);
             query_tab::bind_keys(cx);
+            settings::Settings::init(cx);
             new_connection_dialog::bind_keys(cx);
             install_menus_and_keys(cx);
-            let session = storage::load_session();
+            let mut session = storage::load_session();
+            // "Açılışta sekmeleri geri yükle" kapalıysa yalnızca pencere boyutu kalır.
+            if !settings::Settings::get(cx).restore_session {
+                session.tabs.clear();
+                session.active = None;
+            }
             let bounds = match session.window {
                 Some((x, y, width, height)) if width > 200. && height > 200. => Bounds {
                     origin: gpui::point(px(x), px(y)),

@@ -182,6 +182,7 @@ pub enum SidebarEvent {
         id: usize,
     },
     AddConnectionRequested,
+    SettingsRequested,
     QueryEditorRequested {
         id: usize,
         config: ConnectionConfig,
@@ -699,6 +700,14 @@ impl Sidebar {
     }
 
     /// Yeni bir bağlantıyı listenin sonuna ekler ve diske kaydeder.
+    /// Tüm bağlantılar (karşılama ekranı için).
+    pub fn connections(&self) -> Vec<(usize, ConnectionConfig)> {
+        self.nodes
+            .iter()
+            .map(|node| (node.id, node.config.clone()))
+            .collect()
+    }
+
     /// Kalıcı kimliğiyle bir bağlantı (açık sekmeleri geri yüklerken).
     pub fn connection_by_uid(&self, uid: &str) -> Option<(usize, ConnectionConfig)> {
         self.nodes
@@ -1149,6 +1158,27 @@ impl Render for Sidebar {
                     .text_color(theme::text_muted())
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().flex_1().child("Bağlantılar"))
+                    .child(
+                        div()
+                            .id("open-settings")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::hover()))
+                            .tooltip(crate::tooltip::text_tooltip("Ayarlar (⌘,)"))
+                            .child(
+                                svg()
+                                    .path(icon::SETTINGS)
+                                    .size(px(13.))
+                                    .text_color(theme::text_muted()),
+                            )
+                            .on_click(cx.listener(|_this, _event, _window, cx| {
+                                cx.emit(SidebarEvent::SettingsRequested)
+                            })),
+                    )
                     .child(
                         div()
                             .id("refresh-tree")

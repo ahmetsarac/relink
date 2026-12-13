@@ -49,9 +49,6 @@ pub struct QueryResult {
     pub rows: Vec<Vec<Value>>,
 }
 
-/// Bir sorgudan en fazla bu kadar satır okunur. Grid virtualize olduğu için büyük tutabiliyoruz.
-pub const ROW_LIMIT: usize = 10_000;
-
 /// Çalışan bir sorguyu başka bir iş parçacığından durdurur (bkz. `DbDriver::canceler`).
 /// Durdurulan sorgu, kendi iş parçacığında sunucunun "iptal edildi" hatasıyla biter.
 pub trait Canceler: Send + Sync {

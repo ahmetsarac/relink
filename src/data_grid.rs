@@ -1551,7 +1551,7 @@ impl Render for DataGrid {
                                 )
                                 .flex_1()
                                 .font_family(theme::DATA_FONT)
-                                .text_size(px(12.))
+                                .text_size(px(crate::settings::grid_font_size()))
                                 .track_scroll(&self.rows_scroll),
                             ),
                     ),
@@ -1675,7 +1675,7 @@ pub fn load_more_rows(
         let result = cx
             .background_spawn(async move {
                 pool.run(connection_id, &config, |driver| {
-                    driver.fetch_page(&sql, offset, crate::db::ROW_LIMIT)
+                    driver.fetch_page(&sql, offset, crate::settings::row_batch())
                 })
             })
             .await;

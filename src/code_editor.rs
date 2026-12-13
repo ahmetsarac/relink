@@ -100,8 +100,6 @@ pub enum CodeEditorEvent {
     Run,
 }
 
-const FONT_SIZE: f32 = 13.;
-const LINE_HEIGHT: f32 = 20.;
 const GUTTER_WIDTH: f32 = 48.;
 const PADDING_Y: f32 = 8.;
 const INDENT: &str = "    ";
@@ -463,7 +461,7 @@ impl CodeEditor {
         if relative_y < px(0.) {
             return 0;
         }
-        let line = (f32::from(relative_y) / LINE_HEIGHT) as usize;
+        let line = (f32::from(relative_y) / crate::settings::editor_line_height()) as usize;
         if line >= layout.lines.len() {
             return self.content.len();
         }
@@ -486,8 +484,9 @@ impl CodeEditor {
         let (line, _) = self.line_col(self.cursor_offset());
         let mut offset = self.scroll.offset();
         let unscrolled_top = layout.text_origin.y - layout.scroll_y;
-        let cursor_top = unscrolled_top + offset.y + px(line as f32 * LINE_HEIGHT);
-        let cursor_bottom = cursor_top + px(LINE_HEIGHT);
+        let cursor_top =
+            unscrolled_top + offset.y + px(line as f32 * crate::settings::editor_line_height());
+        let cursor_bottom = cursor_top + px(crate::settings::editor_line_height());
         if cursor_top < viewport.top() {
             offset.y += viewport.top() - cursor_top;
         } else if cursor_bottom > viewport.bottom() {
@@ -1006,9 +1005,12 @@ impl EntityInputHandler for CodeEditor {
         let range = self.range_from_utf16(&range_utf16);
         let (line, col) = self.line_col(range.start);
         let shaped = layout.lines.get(line)?;
-        let top = layout.text_origin.y + px(line as f32 * LINE_HEIGHT);
+        let top = layout.text_origin.y + px(line as f32 * crate::settings::editor_line_height());
         let left = layout.text_origin.x + shaped.x_for_index(col);
-        Some(Bounds::new(point(left, top), size(px(1.), px(LINE_HEIGHT))))
+        Some(Bounds::new(
+            point(left, top),
+            size(px(1.), px(crate::settings::editor_line_height())),
+        ))
     }
 
     fn character_index_for_point(
@@ -1066,8 +1068,8 @@ impl Render for CodeEditor {
             .size_full()
             .bg(theme::bg_sunken())
             .font_family(theme::DATA_FONT)
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(px(crate::settings::editor_font_size()))
+            .line_height(px(crate::settings::editor_line_height()))
             .child(
                 div()
                     .id("code-editor-scroll")
@@ -1093,7 +1095,8 @@ impl CodeEditor {
         let shaped = layout.lines.get(line)?;
         let position = point(
             layout.text_origin.x + shaped.x_for_index(col) - px(6.),
-            layout.text_origin.y + px((line + 1) as f32 * LINE_HEIGHT + 2.),
+            layout.text_origin.y
+                + px((line + 1) as f32 * crate::settings::editor_line_height() + 2.),
         );
         let rows = menu
             .list
@@ -1225,7 +1228,8 @@ impl Element for CodeElement {
         let lines = self.editor.read(cx).line_count();
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = px(lines as f32 * LINE_HEIGHT + PADDING_Y * 2.).into();
+        style.size.height =
+            px(lines as f32 * crate::settings::editor_line_height() + PADDING_Y * 2.).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1240,7 +1244,7 @@ impl Element for CodeElement {
     ) -> Prepaint {
         let editor = self.editor.read(cx);
         let style = window.text_style();
-        let font_size = px(FONT_SIZE);
+        let font_size = px(crate::settings::editor_font_size());
         let (cursor_line, cursor_col) = editor.line_col(editor.cursor_offset());
 
         let mut lines = Vec::new();
@@ -1338,11 +1342,14 @@ impl Element for CodeElement {
                     // Satır sonunu da seçili göster (yeni satır karakteri).
                     shaped.width() + px(6.)
                 };
-                let top = text_origin.y + px(line as f32 * LINE_HEIGHT);
+                let top = text_origin.y + px(line as f32 * crate::settings::editor_line_height());
                 selections.push(fill(
                     Bounds::from_corners(
                         point(text_origin.x + from, top),
-                        point(text_origin.x + to, top + px(LINE_HEIGHT)),
+                        point(
+                            text_origin.x + to,
+                            top + px(crate::settings::editor_line_height()),
+                        ),
                     ),
                     theme::text_selection(),
                 ));
@@ -1359,9 +1366,10 @@ impl Element for CodeElement {
                 Bounds::new(
                     point(
                         text_origin.x + x,
-                        text_origin.y + px(cursor_line as f32 * LINE_HEIGHT + 2.),
+                        text_origin.y
+                            + px(cursor_line as f32 * crate::settings::editor_line_height() + 2.),
                     ),
-                    size(px(2.), px(LINE_HEIGHT - 4.)),
+                    size(px(2.), px(crate::settings::editor_line_height() - 4.)),
                 ),
                 theme::accent(),
             )
@@ -1409,10 +1417,10 @@ impl Element for CodeElement {
             window.paint_quad(selection);
         }
 
-        let line_height = px(LINE_HEIGHT);
+        let line_height = px(crate::settings::editor_line_height());
         let origin = prepaint.text_origin;
         for (ix, line) in prepaint.lines.iter().enumerate() {
-            let y = origin.y + px(ix as f32 * LINE_HEIGHT);
+            let y = origin.y + px(ix as f32 * crate::settings::editor_line_height());
             line.paint(
                 point(origin.x, y),
                 line_height,
@@ -1446,7 +1454,7 @@ impl Element for CodeElement {
             theme::bg_app(),
         ));
         for (ix, number) in prepaint.numbers.iter().enumerate() {
-            let y = origin.y + px(ix as f32 * LINE_HEIGHT);
+            let y = origin.y + px(ix as f32 * crate::settings::editor_line_height());
             // Numaralar sağa yaslı: şeridin sağ kenarından 18 px içeride biter.
             let number_x = bounds.left() + px(GUTTER_WIDTH - 18.) - number.width();
             number

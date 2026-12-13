@@ -12,8 +12,8 @@ use crate::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::completion::Catalog;
 use crate::connection::{ConnectionConfig, DbKind};
 use crate::data_grid::{DataGrid, DataGridEvent};
+use crate::db::QueryOutcome;
 use crate::db::pool::Pool;
-use crate::db::{QueryOutcome, ROW_LIMIT};
 use crate::storage::{self, HistoryEntry};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
@@ -182,7 +182,7 @@ impl QueryTab {
             _subscription: subscription,
             grid_subscriptions: Vec::new(),
             value_viewer: None,
-            auto_commit: true,
+            auto_commit: crate::settings::Settings::get(cx).auto_commit,
             own_key: NEXT_OWN_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tx_open: false,
             tx_count: 0,
@@ -326,6 +326,7 @@ impl QueryTab {
         }
         // Prod: önce onay (sekmede kırmızı çubuk).
         if self.config.environment.is_production()
+            && crate::settings::Settings::get(cx).confirm_production
             && !writes.is_empty()
             && !std::mem::take(&mut self.confirmed)
             && !matches!(self.outcome, Outcome::Running)
@@ -393,7 +394,7 @@ impl QueryTab {
                                 if manual && !tx_open {
                                     driver.begin()?;
                                 }
-                                driver.execute(&query, ROW_LIMIT)
+                                driver.execute(&query, crate::settings::row_batch())
                             }
                         };
                         let result = if manual {

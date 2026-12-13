@@ -18,7 +18,7 @@ use crate::code_editor::CodeEditor;
 use crate::connection::ConnectionConfig;
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
-use crate::db::{ColumnInfo, QueryOutcome, ROW_LIMIT, TableDetails};
+use crate::db::{ColumnInfo, QueryOutcome, TableDetails};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::value_editor::{ValueEditor, ValueEditorEvent};
@@ -230,7 +230,7 @@ impl TableTab {
                         let order = sort.as_ref().map(|(column, asc)| (column.as_str(), *asc));
                         let sql = driver.select_sql(&schema, &table, Some(&filter), order);
                         *ran.borrow_mut() = sql.clone();
-                        Ok((details, driver.execute(&sql, ROW_LIMIT)?))
+                        Ok((details, driver.execute(&sql, crate::settings::row_batch())?))
                     });
                     (result, started.elapsed(), ran.into_inner())
                 })
@@ -512,7 +512,10 @@ impl TableTab {
     /// Bekleyen değişiklikleri tek bir transaction ile veritabanına yazar. Prod'da önce
     /// onay ister (düzenleme çubuğunda).
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.config.environment.is_production() && !std::mem::take(&mut self.save_confirmed) {
+        if self.config.environment.is_production()
+            && crate::settings::Settings::get(cx).confirm_production
+            && !std::mem::take(&mut self.save_confirmed)
+        {
             self.confirm_save = true;
             cx.notify();
             return;

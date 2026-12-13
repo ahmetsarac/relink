@@ -112,6 +112,16 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   imzalar: `RELINK_SIGN_IDENTITY` (ör. Developer ID) ya da bir kez
   `scripts/create-signing-identity.sh` ile oluşturulan "relink Local Signing"; yoksa ad-hoc.
   Sabit imza sayesinde Keychain izni her derlemede yeniden sorulmaz.
+- **Ortam etiketi:** bağlantıya DEV / TEST / STAGING / PROD etiketi verilir; ağaçta,
+  SQL araç çubuğunda rozet, sekmenin üstünde renkli şerit olarak görünür. Prod'da veriyi
+  değiştiren ifadeler ve tablo kayıtları kırmızı bir onay çubuğu bekler. "Salt okunur"
+  bağlantıda bu ifadeler çalıştırılmaz, tablo düzenleme kapalıdır ve oturumun kendisi de
+  salt okunurdur (PG `default_transaction_read_only`, MySQL `READ ONLY`, SQLite read-only).
+- **Ayarlar (⌘, / kenar çubuğundaki dişli):** arayüz, editör ve grid yazı boyutu, satır
+  partisi, yeni sekmelerde otomatik commit, prod onayı, açılışta sekmeleri geri yükleme.
+  Hemen uygulanır, `settings.json`'a yazılır.
+- **Karşılama ekranı:** sekme yokken hızlı eylemler, etiketli bağlantı listesi (tıklayınca
+  SQL editörü) ve kısayol listesi.
 - **Tablo yüklenirken Durdur:** uzun süren tablo yüklemesi de iptal edilebilir.
 - **Veri grid'i:** `uniform_list` ile virtualize edilmiş. Kaydırma çubukları, sütun
   genişletme, hücre seçimi ve Cmd+C ile kopyalama var.
