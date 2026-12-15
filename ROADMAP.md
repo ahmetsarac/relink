@@ -7,11 +7,16 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 
 - **Bağlantılar:** ekleme, düzenleme, silme (onay penceresiyle), sağ tık menüsü,
   `connections.json` dosyasına kaydetme.
-- **Veritabanları:** SQLite, PostgreSQL ve MySQL. Sunucu şifreleri macOS Keychain'de duruyor.
+- **Veritabanları:** SQLite, PostgreSQL, MySQL ve SQL Server. Sunucu şifreleri macOS Keychain'de duruyor.
   MySQL'de veritabanı alanı boş bırakılırsa tüm veritabanları ağaçta şema olarak görünür.
 - **Bağlantı havuzu:** her bağlantı ilk kullanımda açılıp açık tutuluyor, sonraki işlemler
   onu kullanıyor. Bağlantı koparsa bir kez kendiliğinden yeniden bağlanılıyor. Bağlantı
   düzenlenince ya da silinince kapatılıyor.
+- **SQL Server:** `tiberius` ile (ODBC gerekmez), kullanıcı adı/şifreyle giriş. Katalog, DDL,
+  düzenleme, işlem, kaydırdıkça yükleme ve bağlantıyı koparmayan iptal. `GO` satırları
+  batch'leri ayırır; `DECLARE`, `BEGIN ... END` ya da prosedür tanımı içeren batch bölünmez.
+  Salt okunur bağlantıda her ifade sonunda geri alınan bir işlemde çalışır. TLS `rustls` ile
+  (macOS'unki SQL Server'la çalışmıyor). `vendor/tiberius`: iptal yaması (PATCHES.md).
 - **TLS/SSL (Postgres ve MySQL):** Kapalı / Tercih et / Zorunlu / Doğrula modları; macOS'un kendi
   TLS altyapısıyla. "Bağlantıyı test et" bağlantının gerçekten şifreli olup olmadığını da söylüyor.
 - **Nesne ağacı:** bağlantı → şema → Tables / Views / Indexes / Triggers. Şemalar ve
@@ -152,11 +157,14 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 - ER diyagramı **editörü** (ileride en fazla salt-okunur bir ilişki görünümü).
 - Veri / şema karşılaştırma ve senkronizasyon sihirbazları.
 - Görev zamanlayıcı, veri üreteci (mock data), raporlama.
-- Onlarca veritabanı sürücüsü: SQLite, PostgreSQL ve MySQL'e odaklanıyoruz.
+- Onlarca veritabanı sürücüsü: SQLite, PostgreSQL, MySQL ve SQL Server'a odaklanıyoruz.
 - Excel / PDF gibi ağır dışa aktarım biçimleri (CSV ve JSON yeterli).
 - LICENSE dosyası: şimdilik eklenmiyor (karar verildi; tüm haklar saklı).
 
 ## Bilinen sorunlar
+
+- SQL Server: Windows ile giriş ve `SUNUCU\ORNEK` adları yok (örneğin portunu yazın). Bölünmeyen
+  bir batch birden çok sonuç döndürürse yalnızca ilki görünür. SSH tüneli ve Azure denenmedi.
 
 - SSH tünelinde şifreyle giriş yok (anahtar / agent gerekir). Tünel üzerinden "Doğrula"
   SSL modu, sertifika 127.0.0.1 için olmadığından başarısız olur.
@@ -191,6 +199,9 @@ docker run -d --name relink-pg-ssl -e POSTGRES_PASSWORD=relink-test \
   -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
   -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
 ```
+
+SQL Server 2022 (`relink-mssql-test`, port 51433, kullanıcı `sa`, şifre `Relink-test1`,
+veritabanı `relink`; `docker start relink-mssql-test`).
 
 MySQL 8 (port 53306, kullanıcı `root`, şifre `relink-test`, kendinden imzalı SSL ile):
 

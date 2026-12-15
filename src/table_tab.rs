@@ -273,11 +273,12 @@ impl TableTab {
                             .filter(|(names, _)| *names == result.columns)
                             .map(|(_, widths)| widths);
                         // Varsayılan şemada yalnızca tablo adı, diğerlerinde `şema.tablo`.
-                        let export_name = if matches!(this.schema.as_str(), "public" | "main") {
-                            this.table.clone()
-                        } else {
-                            format!("{}.{}", this.schema, this.table)
-                        };
+                        let export_name =
+                            if matches!(this.schema.as_str(), "public" | "main" | "dbo") {
+                                this.table.clone()
+                            } else {
+                                format!("{}.{}", this.schema, this.table)
+                            };
                         let quote = this.config.kind.quote_char();
                         // Tarih/zaman sütunları (takvimli düzenleyici için).
                         let temporal: Vec<bool> = result

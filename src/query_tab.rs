@@ -67,9 +67,11 @@ fn classify(sql: &str) -> Step {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["BEGIN"] | ["BEGIN", "TRANSACTION" | "WORK"] | ["START", "TRANSACTION"] => Step::Begin,
-        ["COMMIT"] | ["COMMIT", "TRANSACTION" | "WORK"] | ["END"] => Step::Commit,
-        ["ROLLBACK"] | ["ROLLBACK", "TRANSACTION" | "WORK"] => Step::Rollback,
+        ["BEGIN"] | ["BEGIN", "TRANSACTION" | "TRAN" | "WORK"] | ["START", "TRANSACTION"] => {
+            Step::Begin
+        }
+        ["COMMIT"] | ["COMMIT", "TRANSACTION" | "TRAN" | "WORK"] | ["END"] => Step::Commit,
+        ["ROLLBACK"] | ["ROLLBACK", "TRANSACTION" | "TRAN" | "WORK"] => Step::Rollback,
         _ => Step::Sql,
     }
 }
@@ -157,7 +159,8 @@ impl QueryTab {
     }
 
     pub fn new(connection_id: usize, config: ConnectionConfig, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(CodeEditor::new);
+        let tsql = config.kind == DbKind::MsSql;
+        let editor = cx.new(|cx| CodeEditor::new(cx).tsql(tsql));
         let subscription = cx.subscribe(&editor, |this, _editor, event, cx| match event {
             CodeEditorEvent::Run => this.run(cx),
         });
@@ -209,7 +212,7 @@ impl QueryTab {
         let (quote, folds_to_lower) = match config.kind {
             DbKind::Postgres => ('"', true),
             DbKind::MySql => ('`', false),
-            DbKind::Sqlite => ('"', false),
+            DbKind::Sqlite | DbKind::MsSql => ('"', false),
         };
         let editor = self.editor.clone();
         self.catalog_task = Some(cx.spawn(async move |_this, cx| {
@@ -246,7 +249,7 @@ impl QueryTab {
         let text = editor
             .selected_text()
             .unwrap_or_else(|| editor.text().to_string());
-        let statements: Vec<String> = crate::code_editor::split_statements(&text)
+        let statements: Vec<String> = crate::code_editor::split_statements(&text, editor.is_tsql())
             .into_iter()
             .map(|range| text[range].trim().to_string())
             .collect();
@@ -305,7 +308,7 @@ impl QueryTab {
     fn start(&mut self, statements: Vec<String>, cx: &mut Context<Self>) {
         let writes: Vec<&String> = statements
             .iter()
-            .filter(|sql| crate::db::is_modifying(sql))
+            .filter(|sql| crate::db::is_modifying(&self.config.kind, sql))
             .collect();
         // Salt okunur bağlantı: veriyi değiştiren ifade hiç çalıştırılmaz.
         if self.config.read_only && !writes.is_empty() && !matches!(self.outcome, Outcome::Running)
@@ -540,7 +543,7 @@ impl QueryTab {
         let statements = self.pending_confirm.as_ref()?;
         let writes: Vec<&String> = statements
             .iter()
-            .filter(|sql| crate::db::is_modifying(sql))
+            .filter(|sql| crate::db::is_modifying(&self.config.kind, sql))
             .collect();
         let first = writes
             .first()

@@ -198,6 +198,14 @@ impl DbDriver for TunneledDriver {
     fn rollback(&mut self) -> Result<(), DbError> {
         self.inner.rollback()
     }
+    fn fetch_page(
+        &mut self,
+        sql: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<QueryOutcome, DbError> {
+        self.inner.fetch_page(sql, offset, limit)
+    }
     /// Tünel kapandıysa bağlantı da ölmüştür: havuz yeniden bağlanır (tünel de yeniden açılır).
     fn is_alive(&mut self) -> bool {
         self.tunnel.is_running() && self.inner.is_alive()

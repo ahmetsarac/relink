@@ -1,3 +1,4 @@
+pub mod mssql;
 pub mod mysql;
 pub mod pool;
 pub mod postgres;
@@ -381,7 +382,10 @@ pub fn quote_identifier(name: &str) -> String {
 /// İfade veriyi ya da şemayı değiştirir mi (INSERT, UPDATE, DELETE, DROP, ALTER, CREATE...)?
 /// Salt okunur ve prod bağlantılarındaki koruma için. Baştaki yorumlar atlanır; `WITH`
 /// ile başlayanlarda gövdede bu sözcükler aranır.
-pub fn is_modifying(sql: &str) -> bool {
+pub fn is_modifying(kind: &DbKind, sql: &str) -> bool {
+    if *kind == DbKind::MsSql {
+        return is_modifying_tsql(sql);
+    }
     const WRITES: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "DROP", "ALTER", "CREATE",
         "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT", "VACUUM", "REINDEX", "CLUSTER", "COPY",
@@ -417,6 +421,150 @@ pub fn is_modifying(sql: &str) -> bool {
         Some(first) => WRITES.contains(&first),
         None => false,
     }
+}
+
+/// SQL'deki çıplak sözcükler, büyük harfle: metin sabitleri, tırnaklı adlar ("a", `a`, [a])
+/// ve yorumlar atlanır. `outer_only`: parantez içindekiler de atlanır.
+pub fn sql_words(sql: &str, outer_only: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut depth = 0usize;
+    let mut chars = sql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // `@değişken` ve `#geçici_tablo` tek sözcüktür; `@update` bir UPDATE değildir.
+        if ch.is_alphanumeric() || matches!(ch, '_' | '@' | '#') {
+            word.push(ch);
+            continue;
+        }
+        if !word.is_empty() {
+            if depth == 0 || !outer_only {
+                words.push(word.to_uppercase());
+            }
+            word.clear();
+        }
+        let mut skip_until = |end: char| while chars.next().is_some_and(|next| next != end) {};
+        match ch {
+            '\'' | '"' | '`' => skip_until(ch),
+            '[' => skip_until(']'),
+            '-' if chars.peek() == Some(&'-') => {
+                while chars.next().is_some_and(|next| next != '\n') {}
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = ' ';
+                for next in chars.by_ref() {
+                    if previous == '*' && next == '/' {
+                        break;
+                    }
+                    previous = next;
+                }
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if !word.is_empty() && (depth == 0 || !outer_only) {
+        words.push(word.to_uppercase());
+    }
+    words
+}
+
+/// T-SQL'de ifadeler `;` olmadan art arda yazılabilir (`SELECT 1 DELETE FROM t`); bu yüzden
+/// yalnızca ilk sözcüğe değil bütün metne bakılır. Aranan sözcüklerin hepsi ayrılmıştır:
+/// tırnaksız ad olarak kullanılamazlar.
+fn is_modifying_tsql(sql: &str) -> bool {
+    const WRITES: &[&str] = &[
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "DENY",
+        "BACKUP",
+        "RESTORE",
+        "DBCC",
+        "KILL",
+        "RECONFIGURE",
+        "SHUTDOWN",
+        "WRITETEXT",
+        "UPDATETEXT",
+    ];
+    // Bunlardan biriyle başlamayan bir batch, EXEC yazılmadan çağrılan bir prosedürdür.
+    const STARTS: &[&str] = &[
+        "SELECT",
+        "WITH",
+        "DECLARE",
+        "SET",
+        "IF",
+        "WHILE",
+        "BEGIN",
+        "PRINT",
+        "USE",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVE",
+        "WAITFOR",
+        "RAISERROR",
+        "THROW",
+        "RETURN",
+        "GOTO",
+        "OPEN",
+        "FETCH",
+        "CLOSE",
+        "DEALLOCATE",
+        "END",
+    ];
+    // Yalnızca bilgi veren sistem prosedürleri.
+    const READ_PROCEDURES: &[&str] = &[
+        "SP_HELP",
+        "SP_HELPTEXT",
+        "SP_HELPINDEX",
+        "SP_HELPCONSTRAINT",
+        "SP_HELPDB",
+        "SP_COLUMNS",
+        "SP_TABLES",
+        "SP_WHO",
+        "SP_WHO2",
+        "SP_LOCK",
+        "SP_SPACEUSED",
+        "SP_DEPENDS",
+        "SP_DATABASES",
+        "SP_PKEYS",
+        "SP_FKEYS",
+        "SP_STATISTICS",
+    ];
+    let words = sql_words(sql, false);
+    let calls_only_reads = |from: usize| {
+        words[from..]
+            .iter()
+            .find(|word| !matches!(word.as_str(), "SYS" | "DBO" | "MASTER"))
+            .is_some_and(|word| READ_PROCEDURES.contains(&word.as_str()))
+    };
+    let Some(first) = words.first() else {
+        return false;
+    };
+    for (ix, word) in words.iter().enumerate() {
+        let writes = match word.as_str() {
+            "EXEC" | "EXECUTE" => !calls_only_reads(ix + 1),
+            // SELECT ... INTO tablo. Değişkene (@x) ya da geçici tabloya (#t) ise yazma sayılmaz.
+            "INTO" => !words
+                .get(ix + 1)
+                .is_some_and(|target| target.starts_with(['@', '#'])),
+            other => WRITES.contains(&other),
+        };
+        if writes {
+            return true;
+        }
+    }
+    !STARTS.contains(&first.as_str())
+        && !matches!(first.as_str(), "EXEC" | "EXECUTE")
+        && !calls_only_reads(0)
 }
 
 /// `sql`'in `offset`'ten sonraki satırlarını getiren SQL. Sorguda zaten bir `LIMIT` varsa
@@ -493,11 +641,13 @@ pub fn connect_with_password(
     password: Option<&str>,
 ) -> Result<Box<dyn DbDriver>, DbError> {
     // SSH tüneli: önce tüneli aç, sonra sürücüyü tünelin yerel ucuna bağla.
-    if let (Some(ssh), DbKind::Postgres | DbKind::MySql) = (&config.ssh, &config.kind) {
-        let default_port = if config.kind == DbKind::MySql {
-            3306
-        } else {
-            5432
+    if let (Some(ssh), DbKind::Postgres | DbKind::MySql | DbKind::MsSql) =
+        (&config.ssh, &config.kind)
+    {
+        let default_port = match config.kind {
+            DbKind::MySql => 3306,
+            DbKind::MsSql => 1433,
+            _ => 5432,
         };
         let target_host = config.host.clone().unwrap_or_else(|| "localhost".into());
         let tunnel = tunnel::Tunnel::open(ssh, &target_host, config.port.unwrap_or(default_port))?;
@@ -532,6 +682,8 @@ pub fn connect_with_password(
             }
             Ok(Box::new(driver))
         }
+        // Salt okunurluğu sürücünün kendisi uygular (oturum ayarı yok).
+        DbKind::MsSql => Ok(Box::new(mssql::MsSqlDriver::connect(config, password)?)),
     }
 }
 
@@ -556,7 +708,7 @@ mod paging_tests {
 
 #[cfg(test)]
 mod modifying_tests {
-    use super::is_modifying;
+    use super::{DbKind, is_modifying};
 
     #[test]
     fn detects_writes() {
@@ -569,7 +721,7 @@ mod modifying_tests {
             "create index i on t(a)",
             "TRUNCATE t",
         ] {
-            assert!(is_modifying(sql), "{sql}");
+            assert!(is_modifying(&DbKind::Postgres, sql), "{sql}");
         }
         for sql in [
             "select * from t",
@@ -580,7 +732,35 @@ mod modifying_tests {
             "-- delete\nselect 1",
             "",
         ] {
-            assert!(!is_modifying(sql), "{sql}");
+            assert!(!is_modifying(&DbKind::Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn detects_tsql_writes() {
+        for sql in [
+            "select 1 delete from t",
+            "SELECT * INTO yedek FROM t",
+            "DECLARE @x int = 1; UPDATE t SET a = @x",
+            "EXEC dbo.kapat 1",
+            "sp_rename 'a', 'b'",
+            "if 1 = 1 begin truncate table t end",
+            "with x as (select 1 a) insert into t select a from x",
+        ] {
+            assert!(is_modifying(&DbKind::MsSql, sql), "{sql}");
+        }
+        for sql in [
+            "select [update], 'delete' from t -- drop",
+            "select /* insert */ \"create\" from t",
+            "DECLARE @update int; SELECT @update",
+            "EXEC sp_help 'dbo.t'",
+            "exec sys.sp_helptext 'v'",
+            "sp_who2",
+            "select * into #t from x",
+            "SET NOCOUNT ON; SELECT 1",
+            "",
+        ] {
+            assert!(!is_modifying(&DbKind::MsSql, sql), "{sql}");
         }
     }
 }

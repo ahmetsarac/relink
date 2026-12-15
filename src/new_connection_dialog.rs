@@ -115,7 +115,7 @@ impl NewConnectionDialog {
         let port = config.port.unwrap_or(5432).to_string();
         // MySQL bağlantısı veritabanısız kaydedilmiş olabilir: o zaman boş kalsın.
         let database = match config.kind {
-            DbKind::MySql => config.database.clone().unwrap_or_default(),
+            DbKind::MySql | DbKind::MsSql => config.database.clone().unwrap_or_default(),
             _ => text(&config.database, "postgres"),
         };
         let user = text(&config.user, "postgres");
@@ -140,7 +140,7 @@ impl NewConnectionDialog {
             port_input: cx.new(|cx| TextInput::new("5432", cx).with_text(port)),
             database_input: cx.new(|cx| {
                 // MySQL'de veritabanı zorunlu değil; ipucu bunu söylesin.
-                let hint = if config.kind == DbKind::MySql {
+                let hint = if matches!(config.kind, DbKind::MySql | DbKind::MsSql) {
                     "Boş bırakılabilir"
                 } else {
                     "postgres"
@@ -258,6 +258,8 @@ impl NewConnectionDialog {
             DbKind::Postgres => ("5432", "postgres", "postgres", "postgres"),
             // MySQL'de boş bırakılırsa tüm veritabanları ağaçta görünür.
             DbKind::MySql => ("3306", "root", "", "Boş bırakılabilir"),
+            // Boşsa kullanıcının varsayılan veritabanı (genelde master) açılır.
+            DbKind::MsSql => ("1433", "sa", "", "Boşsa kullanıcının varsayılanı"),
             DbKind::Sqlite => return,
         };
         self.port_input
@@ -311,7 +313,7 @@ impl NewConnectionDialog {
                     identity_password: String::new(),
                 })
             }
-            Some(kind @ (DbKind::Postgres | DbKind::MySql)) => {
+            Some(kind @ (DbKind::Postgres | DbKind::MySql | DbKind::MsSql)) => {
                 let host = read(&self.host_input);
                 let database = read(&self.database_input);
                 let user = read(&self.user_input);
@@ -462,7 +464,16 @@ impl NewConnectionDialog {
                                      FROM performance_schema.session_status \
                                      WHERE VARIABLE_NAME = 'Ssl_cipher')"
                         }
-                        _ => "SELECT 'SQLite ' || sqlite_version()",
+                        // Şifreleme bilgisini görmek için yetki gerekir; yoksa yalnızca sürüm.
+                        DbKind::MsSql => {
+                            "IF HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') = 1 \
+                               SELECT 'SQL_Server ' + CAST(SERVERPROPERTY('ProductVersion') AS varchar(40)), \
+                                      LOWER((SELECT encrypt_option FROM sys.dm_exec_connections \
+                                             WHERE session_id = @@SPID)) \
+                             ELSE \
+                               SELECT 'SQL_Server ' + CAST(SERVERPROPERTY('ProductVersion') AS varchar(40))"
+                        }
+                        DbKind::Sqlite => "SELECT 'SQLite ' || sqlite_version()",
                     };
                     let row = match driver.execute(sql, 1)? {
                         QueryOutcome::Rows { result, .. } => {
@@ -478,7 +489,8 @@ impl NewConnectionDialog {
                         .split_whitespace()
                         .take(2)
                         .collect::<Vec<_>>()
-                        .join(" ");
+                        .join(" ")
+                        .replace('_', " ");
                     Ok(match row.get(1).map(|value| value.to_string()).as_deref() {
                         Some("true") => format!("{version}, şifreli (SSL)"),
                         Some(_) => format!("{version}, şifresiz"),
@@ -894,6 +906,7 @@ impl NewConnectionDialog {
             (DbKind::Sqlite, "Bilgisayarındaki bir .db dosyası"),
             (DbKind::Postgres, "Sunucudaki bir PostgreSQL veritabanı"),
             (DbKind::MySql, "Sunucudaki bir MySQL veritabanı"),
+            (DbKind::MsSql, "Microsoft SQL Server ya da Azure SQL"),
         ];
         div()
             .flex()
@@ -1041,13 +1054,15 @@ impl Render for NewConnectionDialog {
         let body = match &self.step {
             Step::ChooseKind => self.render_kind_choice(cx),
             Step::Form(DbKind::Sqlite) => self.render_sqlite_form(cx),
-            Step::Form(DbKind::Postgres | DbKind::MySql) => self.render_server_form(cx),
+            Step::Form(DbKind::Postgres | DbKind::MySql | DbKind::MsSql) => {
+                self.render_server_form(cx)
+            }
         };
 
         let subtitle = match &self.step {
             Step::ChooseKind => "Hangi veritabanına bağlanmak istiyorsun?",
             Step::Form(_) if editing => "Değişiklikler kaydedilince bağlantı yeniden açılır.",
-            Step::Form(DbKind::Postgres | DbKind::MySql) => {
+            Step::Form(DbKind::Postgres | DbKind::MySql | DbKind::MsSql) => {
                 "Sunucu bilgilerini gir. Şifre macOS Keychain'de saklanır."
             }
             Step::Form(_) => "Bağlantıya bir ad ver ve veritabanı dosyasını seç.",

@@ -180,7 +180,7 @@ impl Catalog {
             return None;
         }
 
-        let statement = statement_at(text, cursor);
+        let statement = statement_at(text, cursor, false);
         // Tablo adından hemen sonra yazılan takma ad (`FROM orders o`): öneri gösterme, yoksa
         // Enter'a basınca takma adın yerine bir öneri yazılırdı.
         if !forced && qualifier.is_none() && in_alias_position(&text[statement.start..start]) {

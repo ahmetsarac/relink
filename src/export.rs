@@ -202,7 +202,13 @@ fn markdown(columns: &[String], rows: &[Vec<Cell>]) -> String {
 }
 
 fn insert(columns: &[String], rows: &[Vec<Cell>], table: &str, quote: char) -> String {
+    // `[`: SQL Server lehçesi. Adlar `[ad]`, metinler `N'...'` (yoksa kod sayfasında
+    // olmayan harfler `?` olur), ikili veri `0x...`.
+    let tsql = quote == '[';
     let quote_name = |name: &str| {
+        if tsql {
+            return format!("[{}]", name.replace(']', "]]"));
+        }
         format!(
             "{quote}{}{quote}",
             name.replace(quote, &format!("{quote}{quote}"))
@@ -220,8 +226,12 @@ fn insert(columns: &[String], rows: &[Vec<Cell>], table: &str, quote: char) -> S
             .map(|cell| match cell {
                 Cell::Null => "NULL".to_string(),
                 Cell::Number(text) => text.clone(),
-                Cell::Text(text) => format!("'{}'", text.replace('\'', "''")),
+                Cell::Text(text) => {
+                    let prefix = if tsql { "N" } else { "" };
+                    format!("{prefix}'{}'", text.replace('\'', "''"))
+                }
                 // X'..' SQLite ve MySQL'de çalışır; Postgres'te bytea için '\x..' gerekir.
+                Cell::Bytes(bytes) if tsql => format!("0x{}", hex(bytes)),
                 Cell::Bytes(bytes) => format!("X'{}'", hex(bytes)),
             })
             .collect::<Vec<_>>()

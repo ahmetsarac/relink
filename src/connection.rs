@@ -5,15 +5,18 @@ use serde::{Deserialize, Serialize};
 pub enum DbKind {
     Postgres,
     MySql,
+    MsSql,
     #[default]
     Sqlite,
 }
 
 impl DbKind {
-    /// Ad (tablo, sütun) tırnağı: MySQL ters tırnak, diğerleri çift tırnak.
+    /// Dışa aktarılan INSERT'lerde ad tırnağı: MySQL ters tırnak, SQL Server `[ad]`,
+    /// diğerleri çift tırnak.
     pub fn quote_char(&self) -> char {
         match self {
             DbKind::MySql => '`',
+            DbKind::MsSql => '[',
             DbKind::Sqlite | DbKind::Postgres => '"',
         }
     }
@@ -24,6 +27,7 @@ impl std::fmt::Display for DbKind {
         let text = match self {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL",
+            Self::MsSql => "SQL Server",
             Self::Sqlite => "SQLite",
         };
         write!(f, "{}", text)

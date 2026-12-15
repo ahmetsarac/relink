@@ -107,6 +107,8 @@ const PLACEHOLDER: &str = "-- SQL yazın; ⌘↵ imleçteki ifadeyi (ya da seçi
 
 pub struct CodeEditor {
     focus_handle: FocusHandle,
+    /// SQL Server lehçesi: `GO`, `[ad]` ve `DECLARE`/`BEGIN` blokları tanınır.
+    tsql: bool,
     content: String,
     /// Seçili aralık (bayt). Boşsa yalnızca imleçtir.
     selected_range: Range<usize>,
@@ -192,6 +194,7 @@ impl CodeEditor {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
+            tsql: false,
             content: String::new(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -332,10 +335,19 @@ impl CodeEditor {
             .then(|| self.content[self.selected_range.clone()].to_string())
     }
 
+    pub fn tsql(mut self, on: bool) -> Self {
+        self.tsql = on;
+        self
+    }
+
+    pub fn is_tsql(&self) -> bool {
+        self.tsql
+    }
+
     /// Çalıştırılacak SQL: seçim varsa seçim, yoksa imlecin bulunduğu ifade.
     pub fn sql_to_run(&self) -> Option<String> {
         let text = if self.selected_range.is_empty() {
-            let range = statement_at(&self.content, self.cursor_offset());
+            let range = statement_at(&self.content, self.cursor_offset(), self.tsql);
             self.content[range].to_string()
         } else {
             self.content[self.selected_range.clone()].to_string()
@@ -1545,6 +1557,7 @@ pub const KEYWORDS: &[&str] = &[
     "COUNT",
     "CREATE",
     "CROSS",
+    "DECLARE",
     "DEFAULT",
     "DELETE",
     "DESC",
@@ -1552,6 +1565,7 @@ pub const KEYWORDS: &[&str] = &[
     "DROP",
     "ELSE",
     "END",
+    "EXEC",
     "EXISTS",
     "EXPLAIN",
     "FALSE",
@@ -1574,6 +1588,7 @@ pub const KEYWORDS: &[&str] = &[
     "LIKE",
     "LIMIT",
     "MAX",
+    "MERGE",
     "MIN",
     "NOT",
     "NULL",
@@ -1584,6 +1599,7 @@ pub const KEYWORDS: &[&str] = &[
     "OUTER",
     "PRAGMA",
     "PRIMARY",
+    "PROCEDURE",
     "REAL",
     "RECURSIVE",
     "REFERENCES",
@@ -1596,9 +1612,11 @@ pub const KEYWORDS: &[&str] = &[
     "TABLE",
     "TEXT",
     "THEN",
+    "TOP",
     "TRANSACTION",
     "TRIGGER",
     "TRUE",
+    "TRUNCATE",
     "UNION",
     "UNIQUE",
     "UPDATE",
@@ -1849,19 +1867,80 @@ fn is_blank_statement(text: &str) -> bool {
     rest.trim_end_matches(';').trim().is_empty()
 }
 
+/// T-SQL metnini çalıştırılacak parçalara böler. `GO` satırları (SSMS'in batch ayırıcısı,
+/// sunucuya gönderilmez) her zaman böler. Aradaki batch `;` ile bölünür; ama değişken
+/// (`DECLARE`), `BEGIN ... END` bloğu ya da prosedür/fonksiyon/tetikleyici tanımı içeriyorsa
+/// bütün olarak çalışmalıdır: parçaları tek başına anlamsızdır.
+fn tsql_statements(text: &str) -> Vec<Range<usize>> {
+    let mut statements = Vec::new();
+    let mut batch_start = 0;
+    let mut line_start = 0;
+    let mut push_batch = |batch: Range<usize>| {
+        let body = &text[batch.clone()];
+        let words = crate::db::sql_words(body, false);
+        let defines_module = words.iter().enumerate().any(|(ix, word)| {
+            matches!(word.as_str(), "CREATE" | "ALTER")
+                && words[ix + 1..].iter().take(3).any(|next| {
+                    matches!(next.as_str(), "PROC" | "PROCEDURE" | "FUNCTION" | "TRIGGER")
+                })
+        });
+        let has_block = words.iter().enumerate().any(|(ix, word)| {
+            word == "BEGIN"
+                && !matches!(
+                    words.get(ix + 1).map(String::as_str),
+                    None | Some("TRAN" | "TRANSACTION")
+                )
+        });
+        if defines_module || has_block || words.iter().any(|word| word == "DECLARE") {
+            statements.push(batch);
+        } else {
+            statements.extend(
+                raw_statements(body)
+                    .into_iter()
+                    .map(|range| batch.start + range.start..batch.start + range.end),
+            );
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        let mut words = line.trim().trim_end_matches(';').split_whitespace();
+        let is_go = words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("go"))
+            && words.next().is_none();
+        if is_go {
+            push_batch(batch_start..line_start);
+            batch_start = line_start + line.len();
+        }
+        line_start += line.len();
+    }
+    push_batch(batch_start..text.len());
+    statements
+}
+
 /// Metindeki boş olmayan ifadeler ("Tümünü çalıştır" için).
-pub fn split_statements(text: &str) -> Vec<Range<usize>> {
-    raw_statements(text)
+pub fn split_statements(text: &str, tsql: bool) -> Vec<Range<usize>> {
+    let statements = if tsql {
+        tsql_statements(text)
+    } else {
+        raw_statements(text)
+    };
+    statements
         .into_iter()
         .filter(|range| !is_blank_statement(&text[range.clone()]))
         .collect()
 }
 
-pub fn statement_at(text: &str, cursor: usize) -> Range<usize> {
-    let statements = raw_statements(text);
+pub fn statement_at(text: &str, cursor: usize, tsql: bool) -> Range<usize> {
+    let statements = if tsql {
+        tsql_statements(text)
+    } else {
+        raw_statements(text)
+    };
+    // İmleç bir `GO` satırındaysa hiçbir parçanın içinde değildir: öncekini seç.
     let ix = statements
         .iter()
         .position(|range| cursor <= range.end && cursor >= range.start)
+        .or_else(|| statements.iter().rposition(|range| range.end <= cursor))
         .unwrap_or(statements.len() - 1);
     // İmleç boş bir parçadaysa (örn. son `;`'den sonra) öncekine dön.
     let ix = (0..=ix)
@@ -1885,12 +1964,12 @@ mod pure_tests {
     #[test]
     fn picks_statement_under_cursor() {
         let text = "SELECT 1;\nSELECT 'a;b' -- x;y\n  FROM t;\n\n";
-        let first = statement_at(text, 3);
+        let first = statement_at(text, 3, false);
         assert_eq!(text[first].trim(), "SELECT 1;");
-        let second = statement_at(text, 15);
+        let second = statement_at(text, 15, false);
         assert_eq!(text[second].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
         // Sondaki boşlukta: son ifade.
-        let last = statement_at(text, text.len());
+        let last = statement_at(text, text.len(), false);
         assert_eq!(text[last].trim(), "SELECT 'a;b' -- x;y\n  FROM t;");
     }
 
@@ -1919,13 +1998,42 @@ mod pure_tests {
     #[test]
     fn splits_scripts() {
         let text = "SELECT 1; /* a;b */ SELECT 2;\n-- c;d\nCREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;\nSELECT $tag$x;y$tag$;\n  -- son\n";
-        let parts: Vec<&str> = split_statements(text)
+        let parts: Vec<&str> = split_statements(text, false)
             .into_iter()
             .map(|r| text[r].trim())
             .collect();
         assert_eq!(parts.len(), 4, "{parts:?}");
         assert!(parts[2].contains("RETURN 1; END;"));
         assert!(parts[3].ends_with("$tag$x;y$tag$;"));
+    }
+
+    #[test]
+    fn splits_tsql() {
+        let parts = |text: &str| -> Vec<String> {
+            split_statements(text, true)
+                .into_iter()
+                .map(|range| text[range].trim().to_string())
+                .collect()
+        };
+        assert_eq!(
+            parts("SELECT 1; SELECT 2\nGO\nSELECT 3\ngo\n"),
+            ["SELECT 1;", "SELECT 2", "SELECT 3"]
+        );
+        // Değişken, blok ve prosedür içeren batch bölünmez.
+        for batch in [
+            "DECLARE @x int = 1; SELECT @x;",
+            "BEGIN TRY SELECT 1; END TRY BEGIN CATCH PRINT 'x'; END CATCH",
+            "CREATE OR ALTER PROCEDURE p AS SELECT 1; SELECT 2;",
+        ] {
+            assert_eq!(
+                parts(&format!("{batch}\nGO\nSELECT 9")),
+                [batch, "SELECT 9"]
+            );
+        }
+        assert_eq!(parts("BEGIN TRAN; SELECT 1; COMMIT;").len(), 3);
+        // İmleç GO satırındayken üstteki batch.
+        let text = "SELECT 1\nGO\nSELECT 2";
+        assert_eq!(text[statement_at(text, 10, true)].trim(), "SELECT 1");
     }
 
     #[test]

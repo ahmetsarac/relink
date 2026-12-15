@@ -28,14 +28,17 @@ pub mod icon {
     pub const DB_SQLITE: &str = "icons/db-sqlite.svg";
     pub const DB_POSTGRES: &str = "icons/db-postgres.svg";
     pub const DB_MYSQL: &str = "icons/db-mysql.svg";
+    pub const DB_MSSQL: &str = "icons/db-mssql.svg";
 
-    /// Veritabanı türünün ikonu: SQLite tüy, PostgreSQL fil, MySQL yunus.
+    /// Veritabanı türünün ikonu: SQLite tüy, PostgreSQL fil, MySQL yunus,
+    /// SQL Server sunucu kasası.
     pub fn for_kind(kind: &crate::connection::DbKind) -> &'static str {
         use crate::connection::DbKind;
         match kind {
             DbKind::Sqlite => DB_SQLITE,
             DbKind::Postgres => DB_POSTGRES,
             DbKind::MySql => DB_MYSQL,
+            DbKind::MsSql => DB_MSSQL,
         }
     }
     pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
@@ -81,6 +84,10 @@ const FILES: &[(&str, &[u8])] = &[
     (
         icon::DB_MYSQL,
         include_bytes!("../assets/icons/db-mysql.svg"),
+    ),
+    (
+        icon::DB_MSSQL,
+        include_bytes!("../assets/icons/db-mssql.svg"),
     ),
     (
         icon::CHEVRON_LEFT,

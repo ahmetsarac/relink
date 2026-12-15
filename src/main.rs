@@ -521,7 +521,7 @@ impl RootView {
         }
 
         // Varsayılan şemadaki tablolar yalın adla, diğerleri `şema.tablo` olarak görünür.
-        let title = if schema == "public" || schema == "main" {
+        let title = if matches!(schema.as_str(), "public" | "main" | "dbo") {
             table.clone()
         } else {
             format!("{schema}.{table}")
