@@ -201,10 +201,11 @@ impl DbDriver for TunneledDriver {
     fn fetch_page(
         &mut self,
         sql: &str,
+        set: usize,
         offset: usize,
         limit: usize,
     ) -> Result<QueryOutcome, DbError> {
-        self.inner.fetch_page(sql, offset, limit)
+        self.inner.fetch_page(sql, set, offset, limit)
     }
     /// Tünel kapandıysa bağlantı da ölmüştür: havuz yeniden bağlanır (tünel de yeniden açılır).
     fn is_alive(&mut self) -> bool {

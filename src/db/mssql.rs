@@ -25,13 +25,16 @@ use super::{
     QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
     is_modifying, sql_words,
 };
-use crate::connection::{ConnectionConfig, DbKind, SslMode};
+use crate::connection::{ConnectionConfig, DbKind, SqlLogin, SslMode};
 
 type SqlClient = Client<Compat<TcpStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_PORT: u16 = 1433;
+/// SQL Server Browser hizmetinin UDP portu.
+const BROWSER_PORT: u16 = 1434;
 
 /// Bir sütunun tipi, SQL'de yazıldığı gibi (`nvarchar(120)`, `decimal(10,2)`).
 /// `c`: sys.columns ya da sys.types benzeri satır, `t`: sys.types.
@@ -107,9 +110,7 @@ impl MsSqlDriver {
             .enable_all()
             .build()
             .map_err(|error| DbError(format!("Çalışma zamanı açılamadı: {error}")))?;
-        let host = config.host.as_deref().unwrap_or("localhost");
-        let port = config.port.unwrap_or(1433);
-        let mut client = runtime.block_on(open(config, password, host, port))?;
+        let mut client = runtime.block_on(open(config, password))?;
         // Bağlantı gerçekten kullanılabiliyor mu ve tarih yazımı dilden bağımsız olsun.
         runtime.block_on(run_batch(&mut client, "SET DATEFORMAT ymd"))?;
         Ok(Self {
@@ -736,7 +737,7 @@ impl DbDriver for MsSqlDriver {
         }
         let modifying = is_modifying(&DbKind::MsSql, sql);
         let outcome =
-            self.guarded(async |client| read_batch(client, sql, max_rows, modifying).await);
+            self.guarded(async |client| read_batch(client, sql, max_rows, None, modifying).await);
         if wrap {
             let undone = self.batch("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION");
             if outcome.is_ok() {
@@ -770,6 +771,7 @@ impl DbDriver for MsSqlDriver {
     fn fetch_page(
         &mut self,
         sql: &str,
+        set: usize,
         offset: usize,
         limit: usize,
     ) -> Result<QueryOutcome, DbError> {
@@ -780,11 +782,15 @@ impl DbDriver for MsSqlDriver {
                     .into(),
             ));
         }
-        if let Some(paged) = offset_sql(sql, offset, limit) {
+        if let Some(paged) = offset_sql(sql, offset, limit).filter(|_| set == 0) {
             return self.execute(&paged, limit);
         }
         // OFFSET eklenemeyen sorgular (TOP, DISTINCT, UNION, DECLARE...): baştan oku, atla.
-        Ok(match self.execute(sql, offset + limit)? {
+        // Yazan ifadeler yukarıda elendi; salt okunur işlem sarmalına gerek yok.
+        let outcome = self.guarded(async |client| {
+            read_batch(client, sql, offset + limit, Some(set), false).await
+        })?;
+        Ok(match outcome {
             QueryOutcome::Rows {
                 mut result,
                 truncated,
@@ -892,30 +898,145 @@ impl MsSqlDriver {
 
 // ---- Bağlantı ----
 
-async fn open(
-    config: &ConnectionConfig,
-    password: Option<&str>,
-    host: &str,
-    port: u16,
-) -> Result<SqlClient, DbError> {
-    let (mut host, mut port) = (host.to_string(), port);
+/// Formdaki "Sunucu" alanının çözümlenmiş hali. SSMS'teki yazımlar kabul edilir:
+/// `sunucu`, `sunucu\\ORNEK`, `sunucu,1450`, `tcp:sunucu`, `.` ve `(local)`.
+#[derive(Debug, PartialEq)]
+pub struct Server {
+    pub host: String,
+    /// Portu SQL Server Browser'a sorulacak örnek. Port elle yazıldıysa `None`.
+    pub instance: Option<String>,
+    pub port: u16,
+}
+
+impl Server {
+    pub fn parse(config: &ConnectionConfig) -> Self {
+        let written = config.host.as_deref().unwrap_or("localhost").trim();
+        let written = written.strip_prefix("tcp:").unwrap_or(written);
+        let (address, comma_port) = match written.rsplit_once(',') {
+            Some((address, port)) if port.trim().parse::<u16>().is_ok() => {
+                (address.trim(), port.trim().parse().ok())
+            }
+            _ => (written, None),
+        };
+        let (host, instance) = match address.split_once('\\') {
+            Some((host, instance)) => (host.trim(), Some(instance.trim())),
+            None => (address, None),
+        };
+        let port = comma_port.or(config.port).unwrap_or(DEFAULT_PORT);
+        Self {
+            host: match host {
+                "" | "." | "(local)" => "localhost".into(),
+                host => host.into(),
+            },
+            // Form portu hep 1433 ile açılır: değiştirilmediyse örneğin kendi portu sorulur.
+            // MSSQLSERVER varsayılan örneğin adıdır, Browser'a sorulmaz.
+            instance: instance
+                .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("MSSQLSERVER"))
+                .filter(|_| port == DEFAULT_PORT && comma_port.is_none())
+                .map(str::to_string),
+            port,
+        }
+    }
+}
+
+/// Örneğin TCP portunu sunucudaki SQL Server Browser hizmetine sorar (MS-SQLR).
+async fn instance_port(host: &str, instance: &str, browser_port: u16) -> Result<u16, DbError> {
+    let unreachable = || {
+        DbError(format!(
+            "\"{instance}\" örneğinin portu öğrenilemedi: {host} üzerindeki SQL Server Browser \
+             yanıt vermedi (UDP {browser_port}). Hizmet kapalı ya da güvenlik duvarı engelliyor \
+             olabilir; örneğin portunu Port alanına yazın."
+        ))
+    };
+    let addresses = tokio::net::lookup_host((host, browser_port))
+        .await
+        .map_err(|error| DbError(format!("{host} bulunamadı: {error}")))?;
+    let mut request = vec![4u8];
+    request.extend_from_slice(instance.as_bytes());
+    request.push(0);
+    for address in addresses {
+        let local = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let Ok(socket) = tokio::net::UdpSocket::bind(local).await else {
+            continue;
+        };
+        // UDP paketi kaybolabilir: iki kez dene.
+        for _ in 0..2 {
+            let mut reply = [0u8; 4096];
+            let received = async {
+                socket.connect(address).await?;
+                socket.send(&request).await?;
+                socket.recv(&mut reply).await
+            };
+            match tokio::time::timeout(Duration::from_secs(1), received).await {
+                Ok(Ok(length)) => {
+                    return browser_reply_port(&reply[..length]).ok_or_else(|| {
+                        DbError(format!(
+                            "\"{instance}\" örneği TCP bağlantısı kabul etmiyor (SQL Server \
+                             Configuration Manager'da TCP/IP kapalı olabilir)"
+                        ))
+                    });
+                }
+                // Port kapalı (ICMP reddi): beklemeye gerek yok.
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+    }
+    Err(unreachable())
+}
+
+/// Yanıt: 0x05, u16 uzunluk, `ServerName;DB;InstanceName;X;...;tcp;51433;...;;`.
+fn browser_reply_port(reply: &[u8]) -> Option<u16> {
+    let body = String::from_utf8_lossy(reply.get(3..)?);
+    let mut fields = body.split(';');
+    while let (Some(key), Some(value)) = (fields.next(), fields.next()) {
+        if key.eq_ignore_ascii_case("tcp") {
+            return value.trim().parse().ok();
+        }
+    }
+    None
+}
+
+fn login_method(config: &ConnectionConfig, password: Option<&str>) -> AuthMethod {
+    let password = password.unwrap_or("");
+    match config.login {
+        SqlLogin::Password => {
+            AuthMethod::sql_server(config.user.as_deref().unwrap_or("sa"), password)
+        }
+        SqlLogin::Windows => {
+            AuthMethod::windows(config.user.as_deref().unwrap_or_default(), password)
+        }
+        SqlLogin::Integrated => AuthMethod::Integrated,
+    }
+}
+
+async fn open(config: &ConnectionConfig, password: Option<&str>) -> Result<SqlClient, DbError> {
+    let server = Server::parse(config);
+    let (mut host, mut port) = (server.host, server.port);
+    if let Some(instance) = &server.instance {
+        port = instance_port(&host, instance, BROWSER_PORT).await?;
+    }
+    // "Tercih et": sunucu şifreleme desteklemiyorsa şifresiz yeniden denenir.
+    let mut plain = false;
     // Azure SQL girişten sonra başka bir adrese yönlendirebilir (en fazla birkaç kez).
-    for _ in 0..3 {
+    for _ in 0..4 {
         let mut options = Config::new();
         options.host(&host);
         options.port(port);
         options.application_name(crate::app_info::APP_NAME);
         options.handshake_timeout(Some(HANDSHAKE_TIMEOUT));
-        options.authentication(AuthMethod::sql_server(
-            config.user.as_deref().unwrap_or("sa"),
-            password.unwrap_or(""),
-        ));
+        options.authentication(login_method(config, password));
         if let Some(database) = config.database.as_deref().filter(|name| !name.is_empty()) {
             options.database(database);
         }
         options.encryption(match config.ssl_mode {
             // "Off": yalnızca giriş paketi (şifre) korunur, veri şifresiz gider.
             SslMode::Disable => EncryptionLevel::Off,
+            SslMode::Prefer if plain => EncryptionLevel::NotSupported,
             SslMode::Prefer => EncryptionLevel::On,
             SslMode::Require | SslMode::VerifyFull => EncryptionLevel::Required,
         });
@@ -927,7 +1048,12 @@ async fn open(
             options.trust_cert();
         }
 
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        // Tünel varsa yerel ucuna bağlan; sunucunun adı yine `options.host`'ta.
+        let (dial_host, dial_port) = match &config.dial {
+            Some((host, port)) => (host.as_str(), *port),
+            None => (host.as_str(), port),
+        };
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((dial_host, dial_port)))
             .await
             .map_err(|_| DbError(format!("{host}:{port} yanıt vermedi (zaman aşımı)")))?
             .map_err(|error| DbError(format!("{host}:{port} adresine bağlanılamadı: {error}")))?;
@@ -937,7 +1063,31 @@ async fn open(
             Err(tiberius::error::Error::Routing {
                 host: next_host,
                 port: next_port,
-            }) => (host, port) = (next_host, next_port),
+            }) => {
+                if config.dial.is_some() {
+                    return Err(DbError(format!(
+                        "Sunucu bağlantıyı {next_host}:{next_port} adresine yönlendiriyor; SSH \
+                         tüneli yalnızca {host} adresine gidiyor. Azure SQL'de sunucunun bağlantı \
+                         ilkesini \"Proxy\" yapın."
+                    )));
+                }
+                (host, port) = (next_host, next_port);
+                plain = false;
+            }
+            Err(tiberius::error::Error::Protocol(reason))
+                if config.ssl_mode == SslMode::Prefer
+                    && !plain
+                    && reason.contains("encryption level") =>
+            {
+                plain = true;
+            }
+            Err(tiberius::error::Error::Gssapi(reason)) => {
+                return Err(DbError(format!(
+                    "Kerberos ile girilemedi. Geçerli bir bilet olduğundan (`klist`) ve sunucu \
+                     adının tam yazıldığından emin olun; gerekirse `kinit kullanıcı@ALAN` \
+                     çalıştırın.\n{reason}"
+                )));
+            }
             Err(error) => return Err(error.into()),
         }
     }
@@ -978,58 +1128,100 @@ async fn parameterized(
     Ok(rows.iter().map(row_values).collect())
 }
 
-/// Batch'i çalıştırıp İLK sonuç kümesini okur. Batch yazan bir ifade de içeriyorsa satır
-/// sınırına gelince durdurulmaz, sonuna kadar yürütülür (yazma yarım kalmasın).
+/// Batch'i çalıştırıp sonuç kümelerini okur, her birinden en fazla `max_rows` satır.
+/// `only` verildiyse yalnızca o sıradakini. Gerisine gerek kalmadığında sunucu durdurulur;
+/// batch yazan bir ifade de içeriyorsa sonuna kadar yürütülür (yazma yarım kalmasın).
 async fn read_batch(
     client: &mut SqlClient,
     sql: &str,
     max_rows: usize,
+    only: Option<usize>,
     modifying: bool,
 ) -> Result<QueryOutcome, DbError> {
-    let mut columns: Option<Vec<String>> = None;
-    let mut rows = Vec::new();
-    let mut truncated = false;
+    struct Set {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+        truncated: bool,
+    }
+    let can_stop = !modifying && (only.is_some() || is_single_select(sql));
+    let mut sets: Vec<Set> = Vec::new();
+    let mut stopped = false;
     let mut stream = client.simple_query(sql).await?;
     while let Some(item) = stream.try_next().await? {
         match item {
-            QueryItem::Metadata(metadata) if columns.is_none() => {
-                columns = Some(
-                    metadata
-                        .columns()
-                        .iter()
-                        .map(|column| match column.name() {
-                            "" => "(adsız)".to_string(),
-                            name => name.to_string(),
-                        })
-                        .collect(),
-                );
+            QueryItem::Metadata(metadata) => {
+                let columns = metadata.columns().iter().map(|column| match column.name() {
+                    "" => "(adsız)".to_string(),
+                    name => name.to_string(),
+                });
+                sets.push(Set {
+                    columns: columns.collect(),
+                    rows: Vec::new(),
+                    truncated: false,
+                });
             }
-            QueryItem::Row(row) if row.result_index() == 0 => {
-                if rows.len() < max_rows {
-                    rows.push(row_values(&row));
+            QueryItem::Row(row) => {
+                let ix = sets.len().saturating_sub(1);
+                if only.is_some_and(|wanted| wanted != ix) {
+                    continue;
+                }
+                let Some(set) = sets.last_mut() else {
+                    continue;
+                };
+                if set.rows.len() < max_rows {
+                    set.rows.push(row_values(&row));
                 } else {
-                    truncated = true;
-                    if !modifying {
+                    set.truncated = true;
+                    if can_stop {
+                        stopped = true;
                         break;
                     }
                 }
             }
-            _ => {}
         }
     }
     drop(stream);
-    if truncated && !modifying {
+    if stopped {
         // Kalan satırları okuyup atmak yerine sunucuya "yeter" de.
         stop_query(client).await?;
     }
-    if let Some(columns) = columns {
-        return Ok(QueryOutcome::Rows {
-            result: QueryResult { columns, rows },
-            truncated,
-        });
+    let mut outcomes: Vec<QueryOutcome> = sets
+        .into_iter()
+        .map(|set| QueryOutcome::Rows {
+            result: QueryResult {
+                columns: set.columns,
+                rows: set.rows,
+            },
+            truncated: set.truncated,
+        })
+        .collect();
+    if let Some(ix) = only {
+        if ix < outcomes.len() {
+            return Ok(outcomes.swap_remove(ix));
+        }
+        return Err(DbError("sorgu bu kez o sonucu döndürmedi".into()));
     }
-    let count = parameterless_count(client).await?;
-    Ok(QueryOutcome::Affected(count))
+    match outcomes.len() {
+        0 => Ok(QueryOutcome::Affected(parameterless_count(client).await?)),
+        1 => Ok(outcomes.remove(0)),
+        _ => Ok(QueryOutcome::Many(outcomes)),
+    }
+}
+
+/// Tek bir SELECT mi (yani tek sonuç kümesi)? Emin olunamayan her şeye `false`.
+fn is_single_select(sql: &str) -> bool {
+    let words = sql_words(sql, true);
+    let count = |wanted: &[&str]| {
+        words
+            .iter()
+            .filter(|word| wanted.contains(&word.as_str()))
+            .count()
+    };
+    matches!(words.first().map(String::as_str), Some("SELECT" | "WITH"))
+        && count(&["SELECT"]) == 1 + count(&["UNION", "EXCEPT", "INTERSECT"])
+        && count(&[
+            "EXEC", "EXECUTE", "DECLARE", "IF", "WHILE", "BEGIN", "SET", "PRINT",
+        ]) == 0
 }
 
 /// Az önceki batch'in son ifadesinin etkilediği satır sayısı.
@@ -1292,6 +1484,60 @@ mod tests {
         }
         // Köşeli ayraçlı ad anahtar sözcük sayılmaz.
         assert!(offset_sql("select [top] from t", 10, 5).is_some());
+    }
+
+    #[test]
+    fn parses_server_names() {
+        let parse = |host: &str, port: u16| {
+            let server = Server::parse(&ConnectionConfig {
+                host: Some(host.into()),
+                port: Some(port),
+                ..Default::default()
+            });
+            (server.host, server.instance, server.port)
+        };
+        let some = |name: &str| Some(name.to_string());
+        assert_eq!(parse("db", 1433), ("db".into(), None, 1433));
+        assert_eq!(
+            parse(r"db\SQLEXPRESS", 1433),
+            ("db".into(), some("SQLEXPRESS"), 1433)
+        );
+        // Port elle yazıldıysa örnek adına gerek yok.
+        assert_eq!(parse(r"db\SQLEXPRESS", 50100), ("db".into(), None, 50100));
+        assert_eq!(parse(r"tcp:db\X, 1500", 1433), ("db".into(), None, 1500));
+        assert_eq!(
+            parse(r".\SQLEXPRESS", 1433),
+            ("localhost".into(), some("SQLEXPRESS"), 1433)
+        );
+        assert_eq!(parse(r"db\MSSQLSERVER", 1433), ("db".into(), None, 1433));
+
+        let reply =
+            b"\x05\x00\x00ServerName;DB;InstanceName;X;IsClustered;No;Version;16.0.1;tcp;51433;;";
+        assert_eq!(browser_reply_port(reply), Some(51433));
+        assert_eq!(
+            browser_reply_port(b"\x05\x00\x00ServerName;DB;np;x;;"),
+            None
+        );
+        assert_eq!(browser_reply_port(b""), None);
+    }
+
+    #[test]
+    fn recognizes_single_selects() {
+        for sql in [
+            "select * from t",
+            "with x as (select 1 a) select * from x",
+            "select 1 union all select 2",
+        ] {
+            assert!(is_single_select(sql), "{sql}");
+        }
+        for sql in [
+            "select 1 select 2",
+            "exec p",
+            "declare @x int = 1; select @x",
+            "select 1 exec p",
+        ] {
+            assert!(!is_single_select(sql), "{sql}");
+        }
     }
 
     #[test]

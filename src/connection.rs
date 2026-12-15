@@ -82,6 +82,49 @@ impl SslMode {
     }
 }
 
+/// SQL Server'a giriş türü.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SqlLogin {
+    /// SQL Server'ın kendi kullanıcısı (`sa` gibi).
+    #[default]
+    Password,
+    /// Windows (Active Directory) hesabı, adı ve şifresi yazılarak.
+    Windows,
+    /// Bilgisayarda oturum açmış kullanıcı; şifre sorulmaz.
+    Integrated,
+}
+
+impl SqlLogin {
+    pub const ALL: [SqlLogin; 3] = [SqlLogin::Password, SqlLogin::Windows, SqlLogin::Integrated];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SqlLogin::Password => "SQL Server",
+            SqlLogin::Windows => "Windows hesabı",
+            SqlLogin::Integrated => "Bu oturum",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            SqlLogin::Password => "SQL Server'da tanımlı kullanıcı adı ve şifre.",
+            SqlLogin::Windows => "Windows kullanıcı adını ALAN\\kullanıcı biçiminde yazın.",
+            SqlLogin::Integrated if cfg!(windows) => {
+                "Windows'ta oturum açmış kullanıcıyla girilir, şifre sorulmaz."
+            }
+            SqlLogin::Integrated => {
+                "Kerberos biletiyle girilir, şifre sorulmaz. Bilet yoksa Terminal'de \
+                 `kinit kullanıcı@ALAN` çalıştırın. Sunucunun tam adını yazın (db.sirket.local)."
+            }
+        }
+    }
+}
+
+fn is_default_login(login: &SqlLogin) -> bool {
+    *login == SqlLogin::default()
+}
+
 /// Bağlantının ortamı: renkli bir etiketle her yerde gösterilir. Prod'da veriyi
 /// değiştiren ifadeler çalışmadan önce onay istenir.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -173,6 +216,13 @@ pub struct ConnectionConfig {
     pub database: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Yalnızca SQL Server.
+    #[serde(default, skip_serializing_if = "is_default_login")]
+    pub login: SqlLogin,
+    /// SSH tünelinin yerel ucu: `host`/`port` yerine buraya bağlanılır. `host` sunucunun
+    /// gerçek adı olarak kalır (sertifika ve Kerberos o adla doğrulanır). Dosyaya yazılmaz.
+    #[serde(skip)]
+    pub dial: Option<(String, u16)>,
     #[serde(default, skip_serializing_if = "is_default_ssl")]
     pub ssl_mode: SslMode,
     /// Şifre dosyaya YAZILMAZ; macOS Keychain'de bu anahtarla saklanır.

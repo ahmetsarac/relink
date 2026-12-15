@@ -42,6 +42,8 @@ struct HistoryPanel {
 /// Bir ifadenin sonucu. "Tümünü çalıştır"da her ifade için bir tane.
 struct RunResult {
     sql: String,
+    /// İfadenin kaçıncı sonucu (çoğunlukla tek sonuç: 0).
+    set: usize,
     outcome: Outcome,
 }
 
@@ -320,6 +322,7 @@ impl QueryTab {
             ));
             self.results = vec![RunResult {
                 sql,
+                set: 0,
                 outcome: outcome.clone(),
             }];
             self.selected_result = 0;
@@ -446,12 +449,13 @@ impl QueryTab {
                 this.started = None;
                 this.tick_task = None;
                 this.cancel_requested = false;
-                // Hata varsa onu, yoksa sonuncuyu göster.
+                // Hata varsa onu, yoksa son ifadenin ilk sonucunu göster.
                 this.selected_result = this
                     .results
                     .iter()
                     .position(|r| matches!(r.outcome, Outcome::Failed(_) | Outcome::Cancelled(_)))
-                    .unwrap_or(this.results.len().saturating_sub(1));
+                    .or_else(|| this.results.iter().rposition(|r| r.set == 0))
+                    .unwrap_or(0);
                 this.outcome = this
                     .results
                     .get(this.selected_result)
@@ -472,14 +476,59 @@ impl QueryTab {
         elapsed: Duration,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Birden çok sonuç (T-SQL batch'i, prosedür): her biri ayrı sonuç sekmesi. Geçmişe ve
+        // "devam edilsin mi" kararına tek ifade olarak girer.
+        let (results, failed) = match result {
+            Ok(QueryOutcome::Many(outcomes)) => (outcomes, None),
+            Ok(outcome) => (vec![outcome], None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let cancelled = self.cancel_requested;
-        let outcome = match result {
-            Ok(QueryOutcome::Rows { result, truncated }) => {
+        let mut last = match failed {
+            Some(error) if cancelled => Some(Outcome::Cancelled(error.to_string())),
+            Some(error) => Some(Outcome::Failed(error.to_string())),
+            None => None,
+        };
+        if let Some(outcome) = &last {
+            self.results.push(RunResult {
+                sql: sql.clone(),
+                set: 0,
+                outcome: outcome.clone(),
+            });
+        }
+        for (set, result) in results.into_iter().enumerate() {
+            let outcome = self.show_outcome(&sql, set, result, cx);
+            self.results.push(RunResult {
+                sql: sql.clone(),
+                set,
+                outcome: outcome.clone(),
+            });
+            last = Some(outcome);
+        }
+        let outcome = last.unwrap_or(Outcome::Empty);
+        let keep_going =
+            !cancelled && !matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled(_));
+        self.record_history(&sql, &outcome, elapsed, cx);
+        cx.notify();
+        keep_going
+    }
+
+    /// Sürücünün tek bir sonucunu ekranda gösterilecek hale getirir. `set`: ifadenin kaçıncı
+    /// sonucu ("devamını yükle" onu ister).
+    fn show_outcome(
+        &mut self,
+        sql: &str,
+        set: usize,
+        outcome: QueryOutcome,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
+        match outcome {
+            QueryOutcome::Rows { result, truncated } => {
                 let quote = self.config.kind.quote_char();
                 let grid = cx.new(|cx| {
                     DataGrid::new(result, truncated, cx).with_export_target("sonuc", quote)
                 });
-                let grid_sql = sql.clone();
+                let grid_sql = sql.to_string();
                 self.grid_subscriptions
                     .push(
                         cx.subscribe(&grid, move |this, grid, event, cx| match event {
@@ -492,6 +541,7 @@ impl QueryTab {
                                     this.pool_key(),
                                     this.config.clone(),
                                     grid_sql.clone(),
+                                    set,
                                     *offset,
                                     cx,
                                 ));
@@ -501,21 +551,15 @@ impl QueryTab {
                     );
                 Outcome::Rows(grid)
             }
-            Ok(QueryOutcome::Affected(count)) => {
+            QueryOutcome::Affected(count) => {
                 // CREATE / ALTER / DROP olabilir: tamamlama adlarını tazele.
                 self.load_catalog(cx);
                 Outcome::Affected(count)
             }
-            Ok(QueryOutcome::Message(text)) => Outcome::Message(text),
-            Err(error) if cancelled => Outcome::Cancelled(error.to_string()),
-            Err(error) => Outcome::Failed(error.to_string()),
-        };
-        let keep_going =
-            !cancelled && !matches!(outcome, Outcome::Failed(_) | Outcome::Cancelled(_));
-        self.record_history(&sql, &outcome, elapsed, cx);
-        self.results.push(RunResult { sql, outcome });
-        cx.notify();
-        keep_going
+            QueryOutcome::Message(text) => Outcome::Message(text),
+            // Sürücüler iç içe sonuç döndürmez.
+            QueryOutcome::Many(_) => Outcome::Empty,
+        }
     }
 
     fn select_result(&mut self, ix: usize, cx: &mut Context<Self>) {

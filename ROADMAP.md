@@ -12,7 +12,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
 - **Bağlantı havuzu:** her bağlantı ilk kullanımda açılıp açık tutuluyor, sonraki işlemler
   onu kullanıyor. Bağlantı koparsa bir kez kendiliğinden yeniden bağlanılıyor. Bağlantı
   düzenlenince ya da silinince kapatılıyor.
-- **SQL Server:** `tiberius` ile (ODBC gerekmez), kullanıcı adı/şifreyle giriş. Katalog, DDL,
+- **SQL Server:** `tiberius` ile (ODBC gerekmez). Giriş: SQL Server kullanıcısı, Windows
+  hesabı (`ALAN\kullanıcı`, NTLM) ya da açık oturum (macOS'ta Kerberos bileti, Windows'ta
+  SSPI). Sunucu: `ad`, `ad\ORNEK` (port SQL Server Browser'dan sorulur), `ad,port`. SSH
+  tünelinde sertifika ve Kerberos gerçek sunucu adıyla doğrulanır. Bir batch'in bütün
+  sonuçları ayrı sekmelerde. Katalog, DDL,
   düzenleme, işlem, kaydırdıkça yükleme ve bağlantıyı koparmayan iptal. `GO` satırları
   batch'leri ayırır; `DECLARE`, `BEGIN ... END` ya da prosedür tanımı içeren batch bölünmez.
   Salt okunur bağlantıda her ifade sonunda geri alınan bir işlemde çalışır. TLS `rustls` ile
@@ -163,9 +167,8 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 
 ## Bilinen sorunlar
 
-- SQL Server: Windows ile giriş ve `SUNUCU\ORNEK` adları yok (örneğin portunu yazın). Bölünmeyen
-  bir batch birden çok sonuç döndürürse yalnızca ilki görünür. SSH tüneli ve Azure denenmedi.
-
+- SQL Server: Windows girişi ve SSH tüneli gerçek bir etki alanında / SSH sunucusunda henüz
+  denenmedi; Azure gerçek hesapla denenmedi (yönlendirmesi sahte sunucuyla sınandı).
 - SSH tünelinde şifreyle giriş yok (anahtar / agent gerekir). Tünel üzerinden "Doğrula"
   SSL modu, sertifika 127.0.0.1 için olmadığından başarısız olur.
 - MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.

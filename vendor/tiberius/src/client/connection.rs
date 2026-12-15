@@ -45,8 +45,11 @@ use std::sync::Arc;
 use std::{cmp, fmt::Debug, io, pin::Pin, task};
 use task::Poll;
 use tracing::{event, Level};
+// RELINK PATCH: winauth's NTLMv2 client is pure Rust; use it on every platform.
 #[cfg(all(windows, feature = "winauth"))]
-use winauth::{windows::NtlmSspiBuilder, NextBytes};
+use winauth::windows::NtlmSspiBuilder;
+#[cfg(feature = "winauth")]
+use winauth::NextBytes;
 use zeroize::{Zeroize, Zeroizing};
 
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
@@ -783,7 +786,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 )
                 .await?;
             }
-            #[cfg(all(windows, feature = "winauth"))]
+            #[cfg(all(feature = "winauth", not(all(unix, feature = "sspi-rs"))))]
             AuthMethod::Windows(auth) => {
                 let spn = self.context.spn().to_string();
                 let builder = winauth::NtlmV2ClientBuilder::new().target_spn(spn);

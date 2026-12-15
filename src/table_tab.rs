@@ -320,9 +320,7 @@ impl TableTab {
                         ];
                         State::Loaded(grid)
                     }
-                    Ok((_, QueryOutcome::Affected(_) | QueryOutcome::Message(_))) => {
-                        State::Failed("Tablo sorgusu satır döndürmedi.".to_string())
-                    }
+                    Ok((_, _)) => State::Failed("Tablo sorgusu satır döndürmedi.".to_string()),
                     Err(error) => State::Failed(error.to_string()),
                 };
                 cx.notify();
@@ -342,6 +340,7 @@ impl TableTab {
             self.connection_id,
             self.config.clone(),
             sql,
+            0,
             offset,
             cx,
         ));

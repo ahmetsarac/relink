@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::assets::icon;
-use crate::connection::{ConnectionConfig, DbKind, Environment, SshTunnel, SslMode};
+use crate::connection::{ConnectionConfig, DbKind, Environment, SqlLogin, SshTunnel, SslMode};
 use crate::db::{self, QueryOutcome};
 use crate::secrets;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -66,6 +66,8 @@ pub struct NewConnectionDialog {
     test: TestState,
     test_task: Option<Task<()>>,
     ssl_mode: SslMode,
+    /// SQL Server'a giriş türü.
+    login: SqlLogin,
     environment: Environment,
     read_only: bool,
     // SSH tüneli (isteğe bağlı)
@@ -155,6 +157,7 @@ impl NewConnectionDialog {
             test: TestState::Idle,
             test_task: None,
             ssl_mode: config.ssl_mode,
+            login: config.login,
             environment: config.environment,
             read_only: config.read_only,
             ssh_enabled: config.ssh.is_some(),
@@ -317,8 +320,16 @@ impl NewConnectionDialog {
                 let host = read(&self.host_input);
                 let database = read(&self.database_input);
                 let user = read(&self.user_input);
-                if host.is_empty() || user.is_empty() {
-                    return Err("Sunucu ve kullanıcı boş olamaz.".into());
+                let login = if kind == DbKind::MsSql {
+                    self.login
+                } else {
+                    SqlLogin::default()
+                };
+                if host.is_empty() {
+                    return Err("Sunucu boş olamaz.".into());
+                }
+                if user.is_empty() && login != SqlLogin::Integrated {
+                    return Err("Kullanıcı boş olamaz.".into());
                 }
                 // Postgres her zaman bir veritabanına bağlanır; MySQL'de boş bırakılabilir
                 // (o zaman tüm veritabanları ağaçta şema olarak görünür).
@@ -335,7 +346,8 @@ impl NewConnectionDialog {
                         host: Some(host),
                         port: Some(port),
                         database: (!database.is_empty()).then_some(database),
-                        user: Some(user),
+                        user: (!user.is_empty()).then_some(user),
+                        login,
                         ssl_mode: self.ssl_mode,
                         ssh: self.read_ssh(cx)?,
                         ssl_ca: self
@@ -479,7 +491,7 @@ impl NewConnectionDialog {
                         QueryOutcome::Rows { result, .. } => {
                             result.rows.into_iter().next().unwrap_or_default()
                         }
-                        QueryOutcome::Affected(_) | QueryOutcome::Message(_) => Vec::new(),
+                        _ => Vec::new(),
                     };
                     // Postgres'in sürüm metni uzun: ilk iki sözcük ("PostgreSQL 16.4") yeter.
                     let version = row
@@ -732,6 +744,84 @@ impl NewConnectionDialog {
             )
     }
 
+    /// SQL Server'a giriş türü: kendi kullanıcısı, Windows hesabı ya da açık oturum.
+    fn render_login_choice(&self, cx: &Context<Self>) -> impl IntoElement {
+        let current = self.login;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded_md()
+                    .bg(theme::bg_sunken())
+                    .border_1()
+                    .border_color(theme::line())
+                    .children(SqlLogin::ALL.into_iter().enumerate().map(|(ix, login)| {
+                        let selected = login == current;
+                        div()
+                            .id(("login", ix))
+                            .flex_1()
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .when(selected, |option| {
+                                option
+                                    .bg(theme::bg_raised())
+                                    .text_color(theme::text())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!selected, |option| {
+                                option
+                                    .text_color(theme::text_muted())
+                                    .hover(|style| style.bg(theme::hover()))
+                            })
+                            .child(login.label())
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.choose_login(login, cx);
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_faint())
+                    .child(current.description()),
+            )
+    }
+
+    fn choose_login(&mut self, login: SqlLogin, cx: &mut Context<Self>) {
+        self.login = login;
+        self.test = TestState::Idle;
+        // Hazır gelen `sa` bir Windows hesabı değildir.
+        self.user_input.update(cx, |input, cx| {
+            let untouched = matches!(input.text().trim(), "" | "sa");
+            match login {
+                SqlLogin::Windows => {
+                    input.set_placeholder("ALAN\\kullanıcı", cx);
+                    if untouched {
+                        input.set_text("", cx);
+                    }
+                }
+                _ => {
+                    input.set_placeholder("sa", cx);
+                    if untouched {
+                        input.set_text("sa", cx);
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
     fn render_server_form(&self, cx: &Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -749,13 +839,22 @@ impl NewConnectionDialog {
             )
             .child(field("Veritabanı", self.database_input.clone()))
             .child(field("SSL", self.render_ssl_choice(cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(field("Kullanıcı", self.user_input.clone()).flex_1())
-                    .child(field("Şifre", self.password_input.clone()).flex_1()),
+            .when(self.form_kind() == Some(DbKind::MsSql), |form| {
+                form.child(field("Giriş", self.render_login_choice(cx)))
+            })
+            // "Bu oturum" ile girişte kullanıcı ve şifre yok.
+            .when(
+                self.form_kind() != Some(DbKind::MsSql) || self.login != SqlLogin::Integrated,
+                |form| {
+                    form.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(field("Kullanıcı", self.user_input.clone()).flex_1())
+                            .child(field("Şifre", self.password_input.clone()).flex_1()),
+                    )
+                },
             )
             .child(self.render_certificates(cx))
             .child(self.render_ssh(cx))
@@ -1070,6 +1169,9 @@ impl Render for NewConnectionDialog {
 
         let in_form = matches!(self.step, Step::Form(_));
         let can_save = matches!(self.step, Step::Form(_));
+        // Başlık, düğmeler ve kenar boşlukları; altta mesaj varsa ona da yer bırak.
+        let has_message = self.error.is_some() || !matches!(self.test, TestState::Idle);
+        let chrome = if has_message { 250. } else { 175. };
         let test_line = match &self.test {
             TestState::Idle => None,
             TestState::Running => Some(("Bağlanılıyor...".to_string(), theme::text_muted())),
@@ -1145,7 +1247,14 @@ impl Render for NewConnectionDialog {
                     )
                     .child(div().text_color(theme::text_muted()).child(subtitle)),
             )
-            .child(body)
+            // Form pencereden uzunsa yalnızca bu kısım kayar; başlık ve düğmeler görünür kalır.
+            .child(
+                div()
+                    .id("dialog-body")
+                    .max_h((window.viewport_size().height - px(chrome)).max(px(160.)))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
             .when_some(self.error.clone(), |dialog, error| {
                 dialog.child(div().text_xs().text_color(theme::danger()).child(error))
             })

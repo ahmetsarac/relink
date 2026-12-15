@@ -20,7 +20,15 @@ postgres-native-tls = "0.5.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = [
+    "tds73",
+    "rustls",
+    "chrono",
+    # Windows ile giriş. winauth: ad ve şifreyle NTLM (her platform), açık oturumla SSPI
+    # (Windows). gssapi: açık oturumla Kerberos (macOS/Linux).
+    "winauth",
+    "integrated-auth-gssapi",
+] }
 tokio = { version = "1", default-features = false, features = ["net", "rt", "time", "macros", "sync"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 uuid = { version = "1.29.3", features = ["v4"] }

@@ -1679,6 +1679,7 @@ pub fn load_more_rows(
     connection_id: usize,
     config: crate::connection::ConnectionConfig,
     sql: String,
+    set: usize,
     offset: usize,
     cx: &mut gpui::App,
 ) -> gpui::Task<()> {
@@ -1688,7 +1689,7 @@ pub fn load_more_rows(
         let result = cx
             .background_spawn(async move {
                 pool.run(connection_id, &config, |driver| {
-                    driver.fetch_page(&sql, offset, crate::settings::row_batch())
+                    driver.fetch_page(&sql, set, offset, crate::settings::row_batch())
                 })
             })
             .await;

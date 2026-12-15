@@ -67,6 +67,8 @@ pub enum QueryOutcome {
     Affected(usize),
     /// Satır ya da sayı değil, bilgi ("İşlem başladı").
     Message(String),
+    /// Tek ifadenin (T-SQL batch'i, prosedür) döndürdüğü birden çok sonuç, sırayla.
+    Many(Vec<QueryOutcome>),
 }
 
 /// Bir tablonun yapısı: ağaçta tablonun altında gösterilir.
@@ -306,10 +308,12 @@ pub trait DbDriver: Send {
     }
 
     /// Bir sorgunun `offset`'ten sonraki en fazla `limit` satırı ("devamını yükle").
-    /// Sorgu `LIMIT/OFFSET` ile yeniden çalıştırılır.
+    /// Sorgu `LIMIT/OFFSET` ile yeniden çalıştırılır. `set`: ifade birden çok sonuç
+    /// döndürdüyse (`QueryOutcome::Many`) kaçıncısı.
     fn fetch_page(
         &mut self,
         sql: &str,
+        _set: usize,
         offset: usize,
         limit: usize,
     ) -> Result<QueryOutcome, DbError> {
@@ -644,15 +648,28 @@ pub fn connect_with_password(
     if let (Some(ssh), DbKind::Postgres | DbKind::MySql | DbKind::MsSql) =
         (&config.ssh, &config.kind)
     {
+        let mut local = config.clone();
+        local.ssh = None;
+        if config.kind == DbKind::MsSql {
+            let server = mssql::Server::parse(config);
+            if let Some(instance) = &server.instance {
+                return Err(DbError(format!(
+                    "\"{instance}\" örneğinin portu SSH tüneli üzerinden sorulamaz (SQL Server \
+                     Browser UDP kullanır). Sunucu alanına yalnızca adı, Port alanına örneğin \
+                     portunu yazın."
+                )));
+            }
+            let tunnel = tunnel::Tunnel::open(ssh, &server.host, server.port)?;
+            local.dial = Some(("127.0.0.1".into(), tunnel.local_port));
+            let inner = connect_with_password(&local, password)?;
+            return Ok(Box::new(tunnel::TunneledDriver { inner, tunnel }));
+        }
         let default_port = match config.kind {
             DbKind::MySql => 3306,
-            DbKind::MsSql => 1433,
             _ => 5432,
         };
         let target_host = config.host.clone().unwrap_or_else(|| "localhost".into());
         let tunnel = tunnel::Tunnel::open(ssh, &target_host, config.port.unwrap_or(default_port))?;
-        let mut local = config.clone();
-        local.ssh = None;
         local.host = Some("127.0.0.1".into());
         local.port = Some(tunnel.local_port);
         let inner = connect_with_password(&local, password)?;
