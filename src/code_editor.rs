@@ -146,6 +146,8 @@ pub struct CodeEditor {
     read_only: bool,
     /// Açık öneri listesi.
     completions: Option<CompletionMenu>,
+    /// Odak kaybını dinler: editörden çıkılınca öneri listesi kapanır.
+    blur_subscription: Option<gpui::Subscription>,
 }
 
 /// Editörün altında açılan öneri listesi.
@@ -215,6 +217,7 @@ impl CodeEditor {
             visible_width: Cell::new(0.),
             catalog: None,
             completions: None,
+            blur_subscription: None,
             read_only: false,
         }
     }
@@ -1043,7 +1046,15 @@ impl Focusable for CodeEditor {
 }
 
 impl Render for CodeEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blur_subscription.is_none() {
+            let focus = self.focus_handle.clone();
+            self.blur_subscription = Some(cx.on_blur(&focus, window, |this, _, cx| {
+                if this.completions.take().is_some() {
+                    cx.notify();
+                }
+            }));
+        }
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
