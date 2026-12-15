@@ -167,8 +167,9 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 
 ## Bilinen sorunlar
 
-- SQL Server: Windows girişi ve SSH tüneli gerçek bir etki alanında / SSH sunucusunda henüz
-  denenmedi; Azure gerçek hesapla denenmedi (yönlendirmesi sahte sunucuyla sınandı).
+- SQL Server: Windows hesabı (NTLM) Active Directory'ye doğrulatıldı ama Windows'ta çalışan bir
+  SQL Server'da denenmedi; Linux'taki SQL Server NTLM kabul etmez, orada "Bu oturum"
+  (Kerberos) gerekir. Azure gerçek hesapla denenmedi (yönlendirme sahte sunucuyla sınandı).
 - SSH tünelinde şifreyle giriş yok (anahtar / agent gerekir). Tünel üzerinden "Doğrula"
   SSL modu, sertifika 127.0.0.1 için olmadığından başarısız olur.
 - MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.

@@ -33,6 +33,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_PORT: u16 = 1433;
+const NTLM_REFUSED: u32 = 18452;
 /// SQL Server Browser hizmetinin UDP portu.
 const BROWSER_PORT: u16 = 1434;
 
@@ -1086,6 +1087,16 @@ async fn open(config: &ConnectionConfig, password: Option<&str>) -> Result<SqlCl
                     "Kerberos ile girilemedi. Geçerli bir bilet olduğundan (`klist`) ve sunucu \
                      adının tam yazıldığından emin olun; gerekirse `kinit kullanıcı@ALAN` \
                      çalıştırın.\n{reason}"
+                )));
+            }
+            // 18452 "untrusted domain": Linux'taki SQL Server, NTLM'i şifreye bakmadan reddeder.
+            Err(error)
+                if config.login == SqlLogin::Windows && error.code() == Some(NTLM_REFUSED) =>
+            {
+                return Err(DbError(format!(
+                    "{}\nSunucu bu etki alanına güvenmiyor ya da NTLM kabul etmiyor (Linux'taki SQL \
+                     Server kabul etmez). \"Bu oturum\" (Kerberos) ile girmeyi deneyin.",
+                    DbError::from(error)
                 )));
             }
             Err(error) => return Err(error.into()),
