@@ -11,6 +11,7 @@ use crate::assets::icon;
 use crate::code_editor::{CodeEditor, CodeEditorEvent};
 use crate::completion::Catalog;
 use crate::connection::{ConnectionConfig, DbKind};
+use crate::copy_button::error_message;
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::QueryOutcome;
 use crate::db::pool::Pool;
@@ -1243,11 +1244,11 @@ impl QueryTab {
                     .child(div().text_xs().text_color(theme::text_faint()).child("⌘."))
             })
             .child(self.render_transaction_controls(cx))
-            .children(
-                self.cancel_error
-                    .clone()
-                    .map(|error| div().text_xs().text_color(theme::danger()).child(error)),
-            )
+            .children(self.cancel_error.clone().map(|error| {
+                div()
+                    .text_xs()
+                    .child(error_message("copy-cancel-error", &error))
+            }))
             .child(div().flex_1())
             .children(timing.map(|timing| {
                 div()
@@ -1286,7 +1287,10 @@ impl QueryTab {
             Outcome::Affected(count) => {
                 message(format!("{count} satır etkilendi."), theme::text_muted())
             }
-            Outcome::Failed(error) => message(error.clone(), theme::danger()),
+            Outcome::Failed(error) => div()
+                .p_3()
+                .child(error_message("copy-query-error", error))
+                .into_any_element(),
             Outcome::Message(text) => message(text.clone(), theme::text_muted()),
             Outcome::Cancelled(reason) => {
                 message(format!("Sorgu durduruldu. ({reason})"), theme::text_muted())

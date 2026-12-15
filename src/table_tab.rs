@@ -16,6 +16,7 @@ use gpui::{
 use crate::assets::icon;
 use crate::code_editor::CodeEditor;
 use crate::connection::ConnectionConfig;
+use crate::copy_button::{CopyButton, error_message};
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
 use crate::db::{ColumnInfo, QueryOutcome, TableDetails};
@@ -442,8 +443,7 @@ impl TableTab {
                 .into_any_element(),
             Some(Ddl::Failed(error)) => div()
                 .p_3()
-                .text_color(theme::danger())
-                .child(error.clone())
+                .child(error_message("copy-ddl-error", error))
                 .into_any_element(),
             _ => div()
                 .p_3()
@@ -651,7 +651,14 @@ impl TableTab {
                         theme::success()
                     })
                     .child(text.clone())
-            }));
+            }))
+            // Bu satırda uzun hata kırpılır; düğme tamamını kopyalar.
+            .children(
+                self.notice
+                    .as_ref()
+                    .filter(|(_, error)| *error)
+                    .map(|(text, _)| CopyButton::new("copy-notice", text.clone())),
+            );
 
         if editable && pending == 0 && self.notice.is_none() {
             bar = bar.child(
@@ -859,7 +866,7 @@ impl TableTab {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_color(theme::danger()).child(error.clone()))
+                .child(error_message("copy-table-error", error))
                 .children(self.last_run.as_ref().map(|(_, sql)| {
                     div()
                         .text_xs()

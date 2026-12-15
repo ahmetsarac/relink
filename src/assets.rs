@@ -24,6 +24,8 @@ pub mod icon {
     pub const COLUMN: &str = "icons/column.svg";
     pub const LINK: &str = "icons/link.svg";
     pub const REFRESH: &str = "icons/refresh.svg";
+    pub const COPY: &str = "icons/copy.svg";
+    pub const CHECK: &str = "icons/check.svg";
     pub const SETTINGS: &str = "icons/settings.svg";
     pub const DB_SQLITE: &str = "icons/db-sqlite.svg";
     pub const DB_POSTGRES: &str = "icons/db-postgres.svg";
@@ -69,6 +71,8 @@ const FILES: &[(&str, &[u8])] = &[
     (icon::COLUMN, include_bytes!("../assets/icons/column.svg")),
     (icon::LINK, include_bytes!("../assets/icons/link.svg")),
     (icon::REFRESH, include_bytes!("../assets/icons/refresh.svg")),
+    (icon::COPY, include_bytes!("../assets/icons/copy.svg")),
+    (icon::CHECK, include_bytes!("../assets/icons/check.svg")),
     (
         icon::SETTINGS,
         include_bytes!("../assets/icons/settings.svg"),
