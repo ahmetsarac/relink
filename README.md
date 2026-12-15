@@ -120,8 +120,8 @@ Relink keeps its files in `~/Library/Application Support/dev.relink.app/`:
 
 ## Known limitations
 
-- A connection runs one operation at a time. Opening a folder in the tree waits for a running query
-  on the same connection.
+- Each SQL tab has its own session, but the tree and the table tabs of a connection share one.
+  Opening a folder waits while a large table is loading on the same connection.
 - SSH tunnels need a key or ssh-agent; password login is not supported.
 - For PostgreSQL and MySQL, the strictest TLS mode (verifying the certificate and host name) does not
   work through an SSH tunnel.

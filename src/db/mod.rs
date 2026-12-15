@@ -571,6 +571,24 @@ fn is_modifying_tsql(sql: &str) -> bool {
         && !calls_only_reads(0)
 }
 
+/// İfade tabloların, sütunların ya da başka nesnelerin listesini değiştirmiş olabilir mi?
+/// Evetse ağaç ve tamamlama listesi yenilenir. Emin olunamayan durumda (prosedür çağrısı)
+/// `true` döner: fazladan bir yenileme, eski listeyi göstermekten iyidir.
+pub fn may_change_schema(kind: &DbKind, sql: &str) -> bool {
+    let words = sql_words(sql, false);
+    let has = |wanted: &[&str]| words.iter().any(|word| wanted.contains(&word.as_str()));
+    let starts = |wanted: &[&str]| {
+        words
+            .first()
+            .is_some_and(|word| wanted.contains(&word.as_str()))
+    };
+    has(&["CREATE", "ALTER", "DROP", "RENAME", "SP_RENAME"])
+        // SELECT ... INTO yeni_tablo
+        || (starts(&["SELECT", "WITH"]) && has(&["INTO"]))
+        || starts(&["CALL", "DO"])
+        || (*kind == DbKind::MsSql && has(&["EXEC", "EXECUTE"]) && is_modifying(kind, sql))
+}
+
 /// `sql`'in `offset`'ten sonraki satırlarını getiren SQL. Sorguda zaten bir `LIMIT` varsa
 /// alt sorguya sarılır; yoksa sonuna eklenir (MySQL, alt sorgudaki `ORDER BY`'ı yok
 /// sayabildiği için mümkünse sarmıyoruz). `limit + 1`: devamı var mı diye bakmak için
@@ -725,7 +743,31 @@ mod paging_tests {
 
 #[cfg(test)]
 mod modifying_tests {
-    use super::{DbKind, is_modifying};
+    use super::{DbKind, is_modifying, may_change_schema};
+
+    #[test]
+    fn detects_schema_changes() {
+        for sql in [
+            "create table t (a int)",
+            "-- yeni\nALTER TABLE t ADD b int",
+            "DROP VIEW v",
+            "select * into yedek from t",
+        ] {
+            assert!(may_change_schema(&DbKind::Postgres, sql), "{sql}");
+        }
+        for sql in [
+            "select * from t",
+            "insert into t values ('create table x')",
+            "update t set created = 1 -- drop",
+            "select \"drop\" from t",
+            "",
+        ] {
+            assert!(!may_change_schema(&DbKind::Postgres, sql), "{sql}");
+        }
+        assert!(may_change_schema(&DbKind::MsSql, "EXEC dbo.kur"));
+        assert!(may_change_schema(&DbKind::MsSql, "sp_rename 'a', 'b'"));
+        assert!(!may_change_schema(&DbKind::MsSql, "EXEC sp_help 'dbo.t'"));
+    }
 
     #[test]
     fn detects_writes() {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, Div, ElementId, Entity, EventEmitter,
@@ -114,6 +116,78 @@ impl SchemaNode {
                 .collect(),
         }
     }
+
+    /// Klasörün öğeleri, yüklendiyse.
+    fn items(&self, kind: ObjectKind) -> Option<&Vec<ItemNode>> {
+        let folder = self.folders.iter().find(|folder| folder.kind == kind)?;
+        match &folder.items {
+            LoadState::Loaded(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+/// Seçili satırın adları: şema, klasör, öğe.
+type SelectedPath = (String, Option<ObjectKind>, Option<String>);
+
+/// Veritabanından yeniden okunan yapı (`refresh_structure`).
+#[derive(Default)]
+struct Structure {
+    schemas: Vec<String>,
+    kinds: Vec<ObjectKind>,
+    folders: Vec<(String, ObjectKind, Vec<String>)>,
+    /// (şema, tablo) → yapısı.
+    details: HashMap<(String, String), TableDetails>,
+}
+
+/// Eski ağacı yeni okunan adlarla birleştirir: kalan dallar açık/kapalı durumunu korur,
+/// yeniler eklenir, silinenler gider.
+fn merge_schemas(old: Vec<SchemaNode>, mut fresh: Structure) -> Vec<SchemaNode> {
+    let mut old: HashMap<String, SchemaNode> = old
+        .into_iter()
+        .map(|schema| (schema.name.clone(), schema))
+        .collect();
+    let mut schemas: Vec<SchemaNode> = fresh
+        .schemas
+        .into_iter()
+        .map(|name| {
+            old.remove(&name)
+                .unwrap_or_else(|| SchemaNode::new(name, &fresh.kinds))
+        })
+        .collect();
+    for (schema, kind, names) in fresh.folders {
+        let folder = schemas
+            .iter_mut()
+            .find(|node| node.name == schema)
+            .and_then(|node| node.folders.iter_mut().find(|folder| folder.kind == kind));
+        let Some(folder) = folder else { continue };
+        // Bu arada elle yenilenmiş olabilir; o yükleme kendi sonucunu yazar.
+        let LoadState::Loaded(items) = &mut folder.items else {
+            continue;
+        };
+        let mut old: HashMap<String, ItemNode> = std::mem::take(items)
+            .into_iter()
+            .map(|item| (item.name.clone(), item))
+            .collect();
+        *items = names
+            .into_iter()
+            .map(|name| {
+                let Some(mut item) = old.remove(&name) else {
+                    return ItemNode::new(name);
+                };
+                if matches!(item.details, LoadState::Loaded(_)) {
+                    if let Some(details) = fresh.details.remove(&(schema.clone(), name)) {
+                        item.details = LoadState::Loaded(details);
+                    } else if !item.expanded {
+                        // Kapalı tablo: sütunları değişmiş olabilir, açılınca yeniden okunsun.
+                        item.details = LoadState::NotLoaded;
+                    }
+                }
+                item
+            })
+            .collect();
+    }
+    schemas
 }
 
 struct ConnectionNode {
@@ -310,6 +384,127 @@ impl Sidebar {
         node.expanded = true;
         self.load_schemas(id, cx);
         cx.notify();
+    }
+
+    /// Yapı değişti (bir SQL sekmesinde CREATE, DROP...): yüklü dalları arka planda yeniden
+    /// okur ve yerinde günceller. `refresh_connection`'dan farkı: ağaç "yükleniyor" durumuna
+    /// düşmez, açık tablolar ve seçim korunur. Bağlantı ağaçta hiç açılmadıysa iş yoktur.
+    pub fn refresh_structure(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(node) = self.node_mut(id) else {
+            return;
+        };
+        let LoadState::Loaded(schemas) = &node.schemas else {
+            return;
+        };
+        // Okunacaklar: içeriği yüklü klasörler ve yapısı açık duran tablolar.
+        let mut folders = Vec::new();
+        let mut tables = Vec::new();
+        for schema in schemas {
+            for folder in &schema.folders {
+                let LoadState::Loaded(items) = &folder.items else {
+                    continue;
+                };
+                folders.push((schema.name.clone(), folder.kind));
+                for item in items {
+                    if item.expanded && matches!(item.details, LoadState::Loaded(_)) {
+                        tables.push((schema.name.clone(), item.name.clone()));
+                    }
+                }
+            }
+        }
+        let config = node.config.clone();
+        let pool = Pool::global(cx);
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    pool.run(id, &config, |driver| {
+                        let mut fresh = Structure {
+                            schemas: driver.list_schemas()?,
+                            kinds: driver.object_kinds(),
+                            ..Default::default()
+                        };
+                        for (schema, kind) in &folders {
+                            if fresh.schemas.contains(schema) {
+                                let names = driver.list_objects(schema, *kind)?;
+                                fresh.folders.push((schema.clone(), *kind, names));
+                            }
+                        }
+                        for (schema, table) in &tables {
+                            // Tablo silinmiş olabilir: hata, yenilemeyi durdurmasın.
+                            if let Ok(details) = driver.describe_table(schema, table) {
+                                fresh
+                                    .details
+                                    .insert((schema.clone(), table.clone()), details);
+                            }
+                        }
+                        Ok(fresh)
+                    })
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(fresh) => {
+                    this.apply_structure(id, fresh);
+                    cx.notify();
+                }
+                Err(error) => log::warn!("ağaç yenilenemedi: {error}"),
+            })
+            .ok();
+        });
+        if let Some(node) = self.node_mut(id) {
+            node.load_task = Some(task);
+        }
+    }
+
+    /// Yeni okunan yapıyı ağaca işler. Seçim sıra numarasıyla tutulduğu için, araya yeni bir
+    /// tablo girince başka satıra kaymasın diye adıyla yeniden bulunur.
+    fn apply_structure(&mut self, id: usize, fresh: Structure) {
+        let selected = self.selected_path(id);
+        if let Some(node) = self.node_mut(id)
+            && let LoadState::Loaded(schemas) = &mut node.schemas
+        {
+            *schemas = merge_schemas(std::mem::take(schemas), fresh);
+        }
+        if let Some(path) = selected {
+            self.selected = self.find_path(id, &path);
+        }
+    }
+
+    /// Seçili satır `id` bağlantısının içindeyse adları: şema, klasör, öğe.
+    fn selected_path(&self, id: usize) -> Option<SelectedPath> {
+        let (sx, kind, ix) = match self.selected? {
+            TreeKey::Schema(node, sx) if node == id => (sx, None, None),
+            TreeKey::Folder(node, sx, kind) if node == id => (sx, Some(kind), None),
+            TreeKey::Item(node, sx, kind, ix) if node == id => (sx, Some(kind), Some(ix)),
+            _ => return None,
+        };
+        let node = self.nodes.iter().find(|node| node.id == id)?;
+        let LoadState::Loaded(schemas) = &node.schemas else {
+            return None;
+        };
+        let schema = schemas.get(sx)?;
+        let item = match (kind, ix) {
+            (Some(kind), Some(ix)) => Some(schema.items(kind)?.get(ix)?.name.clone()),
+            _ => None,
+        };
+        Some((schema.name.clone(), kind, item))
+    }
+
+    /// `selected_path`'in tersi. Satır artık yoksa (tablo silindi) `None`.
+    fn find_path(&self, id: usize, (schema, kind, item): &SelectedPath) -> Option<TreeKey> {
+        let node = self.nodes.iter().find(|node| node.id == id)?;
+        let LoadState::Loaded(schemas) = &node.schemas else {
+            return None;
+        };
+        let sx = schemas.iter().position(|node| node.name == *schema)?;
+        Some(match (kind, item) {
+            (Some(kind), Some(item)) => {
+                let items = schemas[sx].items(*kind)?;
+                let ix = items.iter().position(|node| node.name == *item)?;
+                TreeKey::Item(id, sx, *kind, ix)
+            }
+            (Some(kind), None) => TreeKey::Folder(id, sx, *kind),
+            _ => TreeKey::Schema(id, sx),
+        })
     }
 
     /// Başlıktaki yenile düğmesi: seçili bağlantı, yoksa açık olanların hepsi.
@@ -1480,4 +1675,49 @@ fn menu_item(id: &'static str, label: &'static str, danger: bool) -> Stateful<Di
         .when(danger, |item| item.text_color(theme::danger()))
         .hover(|style| style.bg(theme::hover()))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(name: &str, expanded: bool) -> ItemNode {
+        ItemNode {
+            expanded,
+            details: LoadState::Loaded(TableDetails::default()),
+            ..ItemNode::new(name.to_string())
+        }
+    }
+
+    #[test]
+    fn merge_keeps_open_branches() {
+        let mut main = SchemaNode::new("main".into(), &[ObjectKind::Table, ObjectKind::View]);
+        main.expanded = true;
+        main.folders[0].expanded = true;
+        main.folders[0].items = LoadState::Loaded(vec![
+            table("acik", true),
+            table("kapali", false),
+            table("silinen", true),
+        ]);
+        let fresh = Structure {
+            schemas: vec!["ek".into(), "main".into()],
+            kinds: vec![ObjectKind::Table],
+            folders: vec![(
+                "main".into(),
+                ObjectKind::Table,
+                vec!["aaa".into(), "acik".into(), "kapali".into()],
+            )],
+            ..Default::default()
+        };
+        let merged = merge_schemas(vec![main], fresh);
+        assert_eq!(merged[0].name, "ek");
+        assert!(merged[1].expanded && merged[1].folders[0].expanded);
+        let items = merged[1].items(ObjectKind::Table).unwrap();
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["aaa", "acik", "kapali"]);
+        assert!(items[1].expanded && matches!(items[1].details, LoadState::Loaded(_)));
+        assert!(items[2].details.needs_load());
+        // Hiç açılmamış klasöre dokunulmaz.
+        assert!(merged[1].items(ObjectKind::View).is_none());
+    }
 }

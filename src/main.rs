@@ -36,7 +36,7 @@ use gpui_platform::application;
 
 use crate::{
     connection::ConnectionConfig,
-    query_tab::QueryTab,
+    query_tab::{QueryTab, QueryTabEvent},
     sidebar::SidebarEvent,
     storage::{SavedTab, Session},
     table_tab::TableTab,
@@ -543,6 +543,19 @@ impl RootView {
         cx.notify();
     }
 
+    /// Bir SQL sekmesi tabloları değiştirdi: ağacı ve o bağlantının bütün SQL sekmelerindeki
+    /// tamamlama listesini yenile.
+    fn schema_changed(&mut self, connection_id: usize, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.refresh_structure(connection_id, cx)
+        });
+        for tab in &self.tabs {
+            if let (true, TabKind::Query(view)) = (tab.connection_id == connection_id, &tab.kind) {
+                view.update(cx, |view, cx| view.load_catalog(cx));
+            }
+        }
+    }
+
     /// Bağlantı için yeni bir SQL editörü sekmesi açar ve editöre odaklanır.
     fn open_query(
         &mut self,
@@ -553,6 +566,10 @@ impl RootView {
     ) {
         let environment = config.environment;
         let query = cx.new(|cx| QueryTab::new(connection_id, config, cx));
+        cx.subscribe(&query, move |this, _query, event, cx| match event {
+            QueryTabEvent::SchemaChanged => this.schema_changed(connection_id, cx),
+        })
+        .detach();
         query.focus_handle(cx).focus(window, cx);
         let id = self.next_tab_id;
         self.next_tab_id += 1;

@@ -91,9 +91,11 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   çalıştırır; her ifadenin sonucu ayrı bir sonuç sekmesinde (üzerine gelince SQL'i görünür),
   hata ya da durdurma script'i keser. Bölme, yorumların, metinlerin ve Postgres `$$`
   gövdelerinin içindeki `;`'leri dikkate almaz.
+- **Kendiliğinden yenilenen ağaç:** SQL sekmesinde CREATE / ALTER / DROP çalışınca ağaç ve
+  tamamlama listesi yenilenir; açık tablolar ve seçim korunur. Açık işlemde Commit beklenir.
 - **İpuçları:** ağaçta kesilen uzun adların tamamı üzerine gelince görünür.
-- **İşlem kontrolü:** SQL sekmesinde "Otomatik commit" kapatılınca sekme kendi bağlantısını
-  kullanır; ilk ifadede işlem açılır, araç çubuğunda "İşlem açık · N ifade", Commit ve
+- **İşlem kontrolü:** her SQL sekmesinin kendi oturumu vardır. "Otomatik commit"
+  kapatılınca ilk ifadede işlem açılır, araç çubuğunda "İşlem açık · N ifade", Commit ve
   Rollback. Editöre yazılan `BEGIN` / `COMMIT` / `ROLLBACK` da aynı yoldan gider. Açık
   işlemli sekme kapatılırken sorulur; kapanınca işlem geri alınır. Bağlantı koparsa
   ifade işlem dışında tekrar denenmez.
@@ -175,8 +177,8 @@ Bunlar DBeaver'ı ağırlaştıran, günlük işte nadiren kullanılan şeyler:
 - MySQL'de `SLEEP()` durdurulunca hata vermez, `1` döndürür; sonuç yine gösterilir.
 - MySQL'de satır sınırına ulaşan çok büyük bir sorguda, kalan satırlar sunucudan okunup
   atılır; bu birkaç saniye sürebilir.
-- Bir bağlantı aynı anda tek bir iş yapabiliyor: uzun süren bir sorgu çalışırken aynı
-  bağlantının klasörlerini açmak, sorgu bitene kadar bekler.
+- Her SQL sekmesinin kendi oturumu var, ama ağaç ve tablo sekmeleri bağlantı başına tek
+  oturumu paylaşıyor: büyük bir tablo yüklenirken klasör açmak bekler.
 - Postgres'te tanınmayan tipler (`int4range`, diziler...) `<tip_adı>` olarak gösteriliyor.
 - `cargo run` ile çalışan imzasız geliştirme sürümünde macOS, yeniden derlemeden sonra
   Keychain iznini tekrar sorabilir; `scripts/bundle.sh` ile imzalanan paket sormaz.

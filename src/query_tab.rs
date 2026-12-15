@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Subscription,
-    Task, Window, actions, div, prelude::*, px, relative, svg,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
+    Subscription, Task, Window, actions, div, prelude::*, px, relative, svg,
 };
 
 use crate::assets::icon;
@@ -83,7 +83,8 @@ fn classify(sql: &str) -> Step {
 #[derive(Clone)]
 pub struct EditorSplitDrag;
 
-/// Elle işlem modunda her SQL sekmesinin kendi bağlantısı olur; havuzdaki anahtarı.
+/// Her SQL sekmesinin kendi oturumu olur: bir sekmedeki uzun sorgu diğerlerini, tabloları
+/// ve ağacı bekletmez. Bu sayaç oturumların havuzdaki anahtarlarını verir.
 static NEXT_OWN_KEY: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1_000_000);
 
@@ -100,6 +101,14 @@ enum Outcome {
     Message(String),
     Failed(String),
 }
+
+pub enum QueryTabEvent {
+    /// Çalışan ifadeler veritabanının yapısını değiştirdi (CREATE, ALTER, DROP...) ve
+    /// değişiklik kalıcı: ağaç ve tamamlama listeleri yenilenmeli.
+    SchemaChanged,
+}
+
+impl EventEmitter<QueryTabEvent> for QueryTab {}
 
 pub struct QueryTab {
     connection_id: usize,
@@ -130,14 +139,17 @@ pub struct QueryTab {
     /// Bir hücrenin değerine bakmak için açılan pencere (sorgu sonucu salt okunur).
     value_viewer: Option<(Entity<ValueEditor>, Subscription)>,
     // ---- İşlem (transaction) ----
-    /// Açıksa her ifade kendiliğinden onaylanır (ortak bağlantıda). Kapalıysa sekme kendi
-    /// bağlantısını kullanır ve değişiklikler "Commit" ile onaylanana kadar bekler.
+    /// Açıksa her ifade kendiliğinden onaylanır. Kapalıysa değişiklikler "Commit" ile
+    /// onaylanana kadar bekler.
     auto_commit: bool,
     /// Bu sekmenin kendi bağlantısının havuz anahtarı.
     own_key: usize,
     /// Açık bir işlem var mı ve içinde kaç ifade çalıştı.
     tx_open: bool,
     tx_count: usize,
+    /// Yapıyı değiştiren bir ifade çalıştı ama henüz haber verilmedi. Açık işlemde Commit'i
+    /// bekler: o zamana kadar değişikliği diğer oturumlar görmez.
+    schema_dirty: bool,
     pool: Pool,
     /// Editörün yükseklikteki payı (0..1) ve sürükleniyor mu; gövdenin yeri (oran için).
     /// Prod'da veriyi değiştiren ifadeler onay bekliyor; onaylandıysa bir sonraki başlatma
@@ -192,6 +204,7 @@ impl QueryTab {
             own_key: NEXT_OWN_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tx_open: false,
             tx_count: 0,
+            schema_dirty: false,
             pool: Pool::global(cx),
             pending_confirm: None,
             confirmed: false,
@@ -209,7 +222,7 @@ impl QueryTab {
 
     /// Otomatik tamamlama için tablo ve sütun adlarını arka planda yükleyip editöre verir.
     /// Hata olursa sessizce geçer: tamamlama yalnızca anahtar sözcüklerle çalışır.
-    fn load_catalog(&mut self, cx: &mut Context<Self>) {
+    pub fn load_catalog(&mut self, cx: &mut Context<Self>) {
         let pool = Pool::global(cx);
         let (connection_id, config) = (self.connection_id, self.config.clone());
         let (quote, folds_to_lower) = match config.kind {
@@ -263,14 +276,9 @@ impl QueryTab {
         self.run_all(cx);
     }
 
-    /// Sorguların gideceği havuz anahtarı: otomatik commit'te ortak bağlantı, değilse sekmenin
-    /// kendi bağlantısı.
+    /// Sorguların gideceği havuz anahtarı: her SQL sekmesinin kendi oturumu var.
     fn pool_key(&self) -> usize {
-        if self.auto_commit {
-            self.connection_id
-        } else {
-            self.own_key
-        }
+        self.own_key
     }
 
     /// Ayırıcı bırakıldı (kök görünüm haber verir; bırakma bu sekmenin dışında olabilir).
@@ -291,9 +299,6 @@ impl QueryTab {
             return;
         }
         self.auto_commit = on;
-        if on {
-            self.pool.forget(self.own_key);
-        }
         cx.notify();
     }
 
@@ -342,7 +347,7 @@ impl QueryTab {
             cx.notify();
             return;
         }
-        // BEGIN yazıldıysa elle işlem moduna geç (kendi bağlantısında).
+        // BEGIN yazıldıysa elle işlem moduna geç.
         if self.auto_commit && statements.iter().any(|sql| classify(sql) == Step::Begin) {
             self.auto_commit = false;
         }
@@ -413,6 +418,20 @@ impl QueryTab {
                     })
                     .await;
                 this.update(cx, |this, _cx| {
+                    // MySQL'de CREATE / ALTER / DROP açık işlemi kendiliğinden onaylar:
+                    // Commit beklenmez, Rollback da geri almaz.
+                    let ddl_commits = this.config.kind == DbKind::MySql;
+                    // T-SQL batch'i yarıda hata verse de önceki ifadeleri kalıcı olabilir.
+                    let applied = result.is_ok() || this.config.kind == DbKind::MsSql;
+                    match step {
+                        Step::Sql
+                            if applied && crate::db::may_change_schema(&this.config.kind, &sql) =>
+                        {
+                            this.schema_dirty = true;
+                        }
+                        Step::Rollback if !ddl_commits => this.schema_dirty = false,
+                        _ => {}
+                    }
                     match step {
                         Step::Commit | Step::Rollback => {
                             this.tx_open = false;
@@ -432,6 +451,7 @@ impl QueryTab {
                         if error.0.starts_with("Bağlantı koptu") {
                             this.tx_open = false;
                             this.tx_count = 0;
+                            this.schema_dirty &= !manual || ddl_commits;
                         }
                     }
                 })
@@ -450,6 +470,11 @@ impl QueryTab {
                 this.started = None;
                 this.tick_task = None;
                 this.cancel_requested = false;
+                // Script bitince tek haber: ifade başına bir yenileme gerekmez.
+                if this.schema_dirty && (!this.tx_open || this.config.kind == DbKind::MySql) {
+                    this.schema_dirty = false;
+                    cx.emit(QueryTabEvent::SchemaChanged);
+                }
                 // Hata varsa onu, yoksa son ifadenin ilk sonucunu göster.
                 this.selected_result = this
                     .results
@@ -552,11 +577,7 @@ impl QueryTab {
                     );
                 Outcome::Rows(grid)
             }
-            QueryOutcome::Affected(count) => {
-                // CREATE / ALTER / DROP olabilir: tamamlama adlarını tazele.
-                self.load_catalog(cx);
-                Outcome::Affected(count)
-            }
+            QueryOutcome::Affected(count) => Outcome::Affected(count),
             QueryOutcome::Message(text) => Outcome::Message(text),
             // Sürücüler iç içe sonuç döndürmez.
             QueryOutcome::Many(_) => Outcome::Empty,
@@ -1089,11 +1110,9 @@ impl QueryTab {
         self.cancel_requested = true;
         self.cancel_error = None;
         let pool = Pool::global(cx);
-        let connection_id = self.connection_id;
+        let key = self.pool_key();
         self.cancel_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { pool.cancel(connection_id) })
-                .await;
+            let result = cx.background_spawn(async move { pool.cancel(key) }).await;
             if let Err(error) = result {
                 this.update(cx, |this, cx| {
                     this.cancel_requested = false;
