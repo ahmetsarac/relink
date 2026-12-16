@@ -216,6 +216,13 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Metnin tamamını seçer: kutu dolu açılınca yazılan ilk harf eskisinin yerine geçsin.
+    pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        cx.notify();
+    }
+
     // ---- Eylemler (tuş bağlamalarından gelir) ----
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {

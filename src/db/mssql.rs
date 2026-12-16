@@ -21,9 +21,9 @@ use tokio::sync::Notify;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::{
-    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
-    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
-    is_modifying, sql_words,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, ForeignLink, IndexInfo,
+    ObjectKind, QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql,
+    check_single_row, is_modifying, sql_words,
 };
 use crate::connection::{ConnectionConfig, DbKind, SqlLogin, SslMode};
 
@@ -648,7 +648,7 @@ impl DbDriver for MsSqlDriver {
             .map(|key| {
                 // Başka bir şemadaki tabloya bağlanıyorsa adını da yaz.
                 let target = if key.target.0 == schema {
-                    key.target.1
+                    key.target.1.clone()
                 } else {
                     format!("{}.{}", key.target.0, key.target.1)
                 };
@@ -656,6 +656,12 @@ impl DbDriver for MsSqlDriver {
                     name: key.name,
                     columns: key.columns.join(", "),
                     references: format!("{target}({})", key.target_columns.join(", ")),
+                    link: ForeignLink {
+                        columns: key.columns,
+                        target_schema: key.target.0,
+                        target_table: key.target.1,
+                        target_columns: key.target_columns,
+                    },
                 }
             })
             .collect();

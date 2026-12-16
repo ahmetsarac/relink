@@ -23,8 +23,10 @@
 - **Sort and filter on the server**, so both apply to the whole table. Further rows load as you scroll.
 - **Inspect large values** in a dedicated editor: multi-line text, JSON formatting, a date picker,
   and hex or image previews for BLOBs.
+- **Follow foreign keys.** Select a cell such as `customer_id` and open the row it points to.
 - **Copy** a selection as TSV, CSV, JSON, Markdown or SQL `INSERT`s, or **export** the result to a
   CSV, JSON or SQL file.
+- **Jump anywhere** with <kbd>⌘</kbd> <kbd>P</kbd>: tables and views of open connections, tabs, and commands.
 - **Explore the structure** in the object tree: columns, indexes, foreign keys, constraints, views,
   triggers and more, depending on the database. Every table has a DDL view.
 
@@ -35,6 +37,8 @@
 - **Autocomplete** for keywords, functions, schemas, tables and columns. It understands aliases,
   subqueries and CTEs, and can expand `SELECT *` into a column list.
 - **Run** the statement at the cursor, the selection, or a whole script with one result tab per statement.
+- **Edit comfortably:** find and replace, toggle comments, and indent several lines at once.
+- **Open and save `.sql` files.** Unsaved changes are marked on the tab.
 - **Cancel** a running query without losing the connection.
 - **Control transactions** by turning auto-commit off, then committing or rolling back from the toolbar.
 - **Search the query history** of each connection. Open tabs and their SQL come back on the next launch.
@@ -93,6 +97,9 @@ To sign with your own certificate, set `RELINK_SIGN_IDENTITY` when you run `scri
 | --- | --- |
 | <kbd>⌘</kbd> <kbd>N</kbd> | New connection |
 | <kbd>⌘</kbd> <kbd>T</kbd> | New SQL editor |
+| <kbd>⌘</kbd> <kbd>P</kbd> | Find a table, view or tab; type `>` for commands |
+| <kbd>⌘</kbd> <kbd>O</kbd> | Open a `.sql` file |
+| <kbd>⌘</kbd> <kbd>S</kbd> | Save the SQL file (<kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>S</kbd>: save as) |
 | <kbd>⌘</kbd> <kbd>W</kbd> | Close tab |
 | <kbd>⌘</kbd> <kbd>1</kbd>…<kbd>9</kbd> | Go to tab |
 | <kbd>⌘</kbd> <kbd>↵</kbd> | Run the selection or the statement at the cursor |
@@ -101,8 +108,11 @@ To sign with your own certificate, set `RELINK_SIGN_IDENTITY` when you run `scri
 | <kbd>⌃</kbd> <kbd>Space</kbd> | Show completions |
 | <kbd>⌘</kbd> <kbd>Y</kbd> | Query history |
 | <kbd>⌘</kbd> <kbd>R</kbd> | Refresh the table, or run the query |
-| <kbd>⌘</kbd> <kbd>F</kbd> | Go to the filter |
+| <kbd>⌘</kbd> <kbd>F</kbd> | Find and replace in the editor, or go to the table filter |
+| <kbd>⌘</kbd> <kbd>/</kbd> | Comment or uncomment the selected lines |
+| <kbd>⇥</kbd> / <kbd>⇧</kbd> <kbd>⇥</kbd> | Indent or outdent the selected lines |
 | <kbd>⇧</kbd> <kbd>↵</kbd> | Open the cell in the value editor |
+| <kbd>⌘</kbd> <kbd>↵</kbd> on a foreign key cell | Open the related row |
 | <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>C</kbd> | Copy with headers |
 | <kbd>⌘</kbd> <kbd>B</kbd> | Show or hide the sidebar |
 | <kbd>⌘</kbd> <kbd>,</kbd> | Settings |

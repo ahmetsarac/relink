@@ -1,6 +1,7 @@
 use super::{
-    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
-    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, ForeignLink, IndexInfo,
+    ObjectKind, QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql,
+    check_single_row,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags};
@@ -193,27 +194,56 @@ impl DbDriver for SqliteDriver {
 
         // Bir yabancı anahtar birden çok sütundan oluşabilir: aynı `id`'li satırları birleştir.
         let mut stmt = self.conn.prepare(
-            "SELECT id, \"table\", group_concat(\"from\", ', '), group_concat(\"to\", ', ') \
-             FROM (SELECT * FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq) \
-             GROUP BY id ORDER BY id",
+            "SELECT id, \"table\", \"from\", \"to\" \
+             FROM pragma_foreign_key_list(?1, ?2) ORDER BY id, seq",
         )?;
-        let foreign_keys = stmt
+        let rows = stmt
             .query_map([table, schema], |row| {
-                let id: i64 = row.get(0)?;
-                let target: String = row.get(1)?;
-                let to: Option<String> = row.get(3)?;
-                Ok(ForeignKeyInfo {
-                    // SQLite yabancı anahtarlara ad vermez; sıra numarasıyla anıyoruz.
-                    name: format!("fk_{id}"),
-                    columns: row.get(2)?,
-                    // `to` boşsa hedef tablonun birincil anahtarı kastedilir.
-                    references: match to {
-                        Some(to) => format!("{target}({to})"),
-                        None => target,
-                    },
-                })
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut links: Vec<(i64, ForeignLink)> = Vec::new();
+        for (id, target, from, to) in rows {
+            if links.last().is_none_or(|(last, _)| *last != id) {
+                let link = ForeignLink {
+                    target_schema: schema.to_string(),
+                    target_table: target,
+                    ..Default::default()
+                };
+                links.push((id, link));
+            }
+            if let Some((_, link)) = links.last_mut() {
+                link.columns.push(from);
+                link.target_columns.extend(to);
+            }
+        }
+        let mut foreign_keys = Vec::new();
+        for (id, mut link) in links {
+            // `to` boşsa hedef tablonun birincil anahtarı kastedilir.
+            let references = if link.target_columns.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk",
+                )?;
+                link.target_columns = stmt
+                    .query_map([link.target_table.as_str(), schema], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                link.target_table.clone()
+            } else {
+                format!("{}({})", link.target_table, link.target_columns.join(", "))
+            };
+            foreign_keys.push(ForeignKeyInfo {
+                // SQLite yabancı anahtarlara ad vermez; sıra numarasıyla anıyoruz.
+                name: format!("fk_{id}"),
+                columns: link.columns.join(", "),
+                references,
+                link,
+            });
+        }
 
         // UNIQUE kısıtları SQLite'ta otomatik index olarak tutulur (origin = 'u');
         // CHECK'ler yalnızca CREATE TABLE metninde: oradan ayıklıyoruz.
@@ -395,4 +425,34 @@ fn check_clauses(sql: &str) -> Vec<(Option<String>, String)> {
         from = end;
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_foreign_links() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE a (x INTEGER, y TEXT, PRIMARY KEY (y, x));
+             CREATE TABLE b (id INTEGER PRIMARY KEY,
+                 \"p, q\" TEXT, r INTEGER, a2 TEXT REFERENCES a(y),
+                 FOREIGN KEY (\"p, q\", r) REFERENCES a);",
+        )
+        .unwrap();
+        let mut driver = SqliteDriver { conn };
+        let keys = driver.describe_table("main", "b").unwrap().foreign_keys;
+        let link = |columns: &[&str], targets: &[&str]| ForeignLink {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            target_schema: "main".into(),
+            target_table: "a".into(),
+            target_columns: targets.iter().map(|c| c.to_string()).collect(),
+        };
+        let links: Vec<ForeignLink> = keys.iter().map(|key| key.link.clone()).collect();
+        assert_eq!(links.len(), 2);
+        assert!(links.contains(&link(&["a2"], &["y"])));
+        // Hedef sütun yazılmamış: birincil anahtar, kendi sırasıyla.
+        assert!(links.contains(&link(&["p, q", "r"], &["y", "x"])));
+    }
 }

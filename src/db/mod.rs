@@ -115,6 +115,41 @@ pub struct ForeignKeyInfo {
     pub columns: String,
     /// Bağlanılan tablo ve sütunları: `customers(id)`.
     pub references: String,
+    /// Aynı bilginin ayrıştırılmış hali: ilgili satırı açmak için.
+    pub link: ForeignLink,
+}
+
+/// Yabancı anahtarın iki ucu. `columns` ile `target_columns` aynı sıradadır.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ForeignLink {
+    pub columns: Vec<String>,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_columns: Vec<String>,
+}
+
+/// `WHERE` koşulunda bir değer. `number`: olduğu gibi yazılır; metin tırnaklanır.
+pub fn sql_literal(kind: &DbKind, value: &str, number: bool) -> String {
+    if number {
+        return value.to_string();
+    }
+    let quoted = value.replace('\'', "''");
+    match kind {
+        // MySQL'de ters eğik çizgi de kaçış karakteridir.
+        DbKind::MySql => format!("'{}'", quoted.replace('\\', "\\\\")),
+        // `N`: Türkçe gibi ASCII dışı harfler korunsun.
+        DbKind::MsSql => format!("N'{quoted}'"),
+        DbKind::Sqlite | DbKind::Postgres => format!("'{quoted}'"),
+    }
+}
+
+/// Adı o veritabanının tırnağıyla yazar.
+pub fn quote_name(kind: &DbKind, name: &str) -> String {
+    match kind {
+        DbKind::MySql => format!("`{}`", name.replace('`', "``")),
+        DbKind::MsSql => format!("[{}]", name.replace(']', "]]")),
+        DbKind::Sqlite | DbKind::Postgres => quote_identifier(name),
+    }
 }
 
 /// Kaydedilecek tek bir satır değişikliği. Değerler metin olarak gönderilir (`None` = NULL);
@@ -743,7 +778,17 @@ mod paging_tests {
 
 #[cfg(test)]
 mod modifying_tests {
-    use super::{DbKind, is_modifying, may_change_schema};
+    use super::{DbKind, is_modifying, may_change_schema, quote_name, sql_literal};
+
+    #[test]
+    fn quotes_values_and_names() {
+        assert_eq!(sql_literal(&DbKind::Sqlite, "42", true), "42");
+        assert_eq!(sql_literal(&DbKind::Postgres, "O'Neil", false), "'O''Neil'");
+        assert_eq!(sql_literal(&DbKind::MySql, "a\\'b", false), "'a\\\\''b'");
+        assert_eq!(sql_literal(&DbKind::MsSql, "şube", false), "N'şube'");
+        assert_eq!(quote_name(&DbKind::MsSql, "a]b"), "[a]]b]");
+        assert_eq!(quote_name(&DbKind::MySql, "a`b"), "`a``b`");
+    }
 
     #[test]
     fn detects_schema_changes() {

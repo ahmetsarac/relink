@@ -12,8 +12,9 @@ use mysql::prelude::{Protocol, Queryable};
 use mysql::{Column, Conn, Opts, OptsBuilder, SslOpts, TxOpts};
 
 use super::{
-    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
-    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, ForeignLink, IndexInfo,
+    ObjectKind, QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql,
+    check_single_row,
 };
 use crate::connection::{ConnectionConfig, SslMode};
 
@@ -300,31 +301,46 @@ impl DbDriver for MySqlDriver {
             })
             .collect();
 
-        let foreign_keys = self
+        // Her satır anahtarın bir sütunu; aynı adlı art arda satırlar tek anahtardır.
+        let rows = self
             .conn
             .exec::<(String, String, String, String, String), _, _>(
-                "SELECT constraint_name, \
-                        GROUP_CONCAT(column_name ORDER BY ordinal_position SEPARATOR ', '), \
-                        referenced_table_schema, referenced_table_name, \
-                        GROUP_CONCAT(referenced_column_name ORDER BY ordinal_position SEPARATOR ', ') \
+                "SELECT constraint_name, column_name, \
+                        referenced_table_schema, referenced_table_name, referenced_column_name \
                  FROM information_schema.key_column_usage \
                  WHERE table_schema = ? AND table_name = ? AND referenced_table_name IS NOT NULL \
-                 GROUP BY constraint_name, referenced_table_schema, referenced_table_name \
-                 ORDER BY constraint_name",
+                 ORDER BY constraint_name, ordinal_position",
                 params(),
-            )?
+            )?;
+        let mut links: Vec<(String, ForeignLink)> = Vec::new();
+        for (name, column, target_schema, target_table, target_column) in rows {
+            if links.last().is_none_or(|(last, _)| *last != name) {
+                let link = ForeignLink {
+                    target_schema,
+                    target_table,
+                    ..Default::default()
+                };
+                links.push((name, link));
+            }
+            if let Some((_, link)) = links.last_mut() {
+                link.columns.push(column);
+                link.target_columns.push(target_column);
+            }
+        }
+        let foreign_keys = links
             .into_iter()
-            .map(|(name, columns, target_schema, target, target_columns)| {
+            .map(|(name, link)| {
                 // Başka bir veritabanındaki tabloya bağlanıyorsa adını da yaz.
-                let target = if target_schema == schema {
-                    target
+                let target = if link.target_schema == schema {
+                    link.target_table.clone()
                 } else {
-                    format!("{target_schema}.{target}")
+                    format!("{}.{}", link.target_schema, link.target_table)
                 };
                 ForeignKeyInfo {
                     name,
-                    columns,
-                    references: format!("{target}({target_columns})"),
+                    columns: link.columns.join(", "),
+                    references: format!("{target}({})", link.target_columns.join(", ")),
+                    link,
                 }
             })
             .collect();

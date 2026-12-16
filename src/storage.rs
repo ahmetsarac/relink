@@ -117,6 +117,9 @@ pub enum SavedTab {
         connection: String,
         title: String,
         text: String,
+        /// Sekme bir `.sql` dosyasına bağlıysa yolu.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<std::path::PathBuf>,
     },
 }
 

@@ -13,9 +13,9 @@ use postgres::{CancelToken, Client, Config, NoTls, Row};
 use postgres_native_tls::MakeTlsConnector;
 
 use super::{
-    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, IndexInfo, ObjectKind,
-    QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql, check_single_row,
-    quote_identifier,
+    ColumnInfo, ConstraintInfo, DbDriver, DbError, ForeignKeyInfo, ForeignLink, IndexInfo,
+    ObjectKind, QueryOutcome, QueryResult, RowChange, TableDetails, Value, change_sql,
+    check_single_row, quote_identifier,
 };
 use crate::connection::{ConnectionConfig, SslMode};
 
@@ -547,16 +547,19 @@ impl DbDriver for PostgresDriver {
             .client
             .query(
                 "SELECT con.conname::text, \
-                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                        (SELECT array_agg(a.attname::text ORDER BY k.ord) \
                          FROM unnest(con.conkey) WITH ORDINALITY AS k(num, ord) \
                          JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.num), \
                         con.confrelid::regclass::text, \
-                        (SELECT string_agg(a.attname, ', ' ORDER BY k.ord) \
+                        (SELECT array_agg(a.attname::text ORDER BY k.ord) \
                          FROM unnest(con.confkey) WITH ORDINALITY AS k(num, ord) \
-                         JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.num) \
+                         JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.num), \
+                        tn.nspname::text, tc.relname::text \
                  FROM pg_constraint con \
                  JOIN pg_class c ON c.oid = con.conrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_class tc ON tc.oid = con.confrelid \
+                 JOIN pg_namespace tn ON tn.oid = tc.relnamespace \
                  WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2 \
                  ORDER BY 1",
                 &[&schema, &table],
@@ -564,11 +567,17 @@ impl DbDriver for PostgresDriver {
             .iter()
             .map(|row| {
                 let target: String = row.get(2);
-                let to: String = row.get(3);
+                let link = ForeignLink {
+                    columns: row.get(1),
+                    target_columns: row.get(3),
+                    target_schema: row.get(4),
+                    target_table: row.get(5),
+                };
                 ForeignKeyInfo {
                     name: row.get(0),
-                    columns: row.get(1),
-                    references: format!("{target}({to})"),
+                    columns: link.columns.join(", "),
+                    references: format!("{target}({})", link.target_columns.join(", ")),
+                    link,
                 }
             })
             .collect();

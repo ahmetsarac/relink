@@ -24,6 +24,8 @@ use gpui::{
     UTF16Selection, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 
+use crate::text_edit::{self, Edit, INDENT};
+use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 
 actions!(
@@ -54,10 +56,23 @@ actions!(
         Redo,
         CloseCompletions,
         ShowCompletions,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordLeft,
+        Outdent,
+        ToggleComment,
+        Find,
+        FindNext,
+        FindPrevious,
+        CloseFind,
     ]
 );
 
 const CONTEXT: &str = "CodeEditor";
+/// Editör ile arama çubuğunu saran kap: ikisinden birindeyken geçerli kısayollar.
+const FRAME: &str = "CodeEditorFrame";
 
 /// Uygulama açılırken bir kez çağrılır.
 pub fn bind_keys(cx: &mut App) {
@@ -92,6 +107,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", Redo, c),
         KeyBinding::new("escape", CloseCompletions, c),
         KeyBinding::new("ctrl-space", ShowCompletions, c),
+        KeyBinding::new("alt-left", WordLeft, c),
+        KeyBinding::new("alt-right", WordRight, c),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+        KeyBinding::new("alt-shift-right", SelectWordRight, c),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, c),
+        KeyBinding::new("shift-tab", Outdent, c),
+        KeyBinding::new("cmd-/", ToggleComment, c),
+        KeyBinding::new("cmd-f", Find, Some(FRAME)),
+        KeyBinding::new("cmd-g", FindNext, Some(FRAME)),
+        KeyBinding::new("cmd-shift-g", FindPrevious, Some(FRAME)),
+        KeyBinding::new("escape", CloseFind, Some(FRAME)),
+        KeyBinding::new("shift-enter", FindPrevious, Some("FindBar")),
     ]);
 }
 
@@ -102,7 +129,6 @@ pub enum CodeEditorEvent {
 
 const GUTTER_WIDTH: f32 = 48.;
 const PADDING_Y: f32 = 8.;
-const INDENT: &str = "    ";
 const PLACEHOLDER: &str = "-- SQL yazın; ⌘↵ imleçteki ifadeyi (ya da seçimi) çalıştırır";
 
 pub struct CodeEditor {
@@ -148,6 +174,17 @@ pub struct CodeEditor {
     completions: Option<CompletionMenu>,
     /// Odak kaybını dinler: editörden çıkılınca öneri listesi kapanır.
     blur_subscription: Option<gpui::Subscription>,
+    /// Açık arama çubuğu (⌘F).
+    find: Option<FindBar>,
+}
+
+/// Bul ve değiştir çubuğu. Eşleşmeler saklanmaz: metin her değiştiğinde eskirdi.
+struct FindBar {
+    query: Entity<TextInput>,
+    replacement: Entity<TextInput>,
+    /// Son aranan metin: kutu her bildirimde değil, metni değişince arasın.
+    last_query: String,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 /// Editörün altında açılan öneri listesi.
@@ -218,6 +255,7 @@ impl CodeEditor {
             catalog: None,
             completions: None,
             blur_subscription: None,
+            find: None,
             read_only: false,
         }
     }
@@ -628,7 +666,327 @@ impl CodeEditor {
         if let Some(menu) = &self.completions {
             return self.accept_completion(menu.selected, window, cx);
         }
-        self.replace_text_in_range(None, INDENT, window, cx);
+        if self.selected_range.is_empty() {
+            self.replace_text_in_range(None, INDENT, window, cx);
+        } else {
+            let edits = text_edit::indent(&self.content, &self.selected_range);
+            self.apply_edits(edits, window, cx);
+        }
+    }
+
+    fn outdent(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
+        let edits = text_edit::outdent(&self.content, &self.selected_range);
+        self.apply_edits(edits, window, cx);
+    }
+
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
+        // Düz metinde (hücre değeri, JSON) `--` yorum değildir.
+        if !self.plain {
+            let edits = text_edit::toggle_comment(&self.content, &self.selected_range);
+            self.apply_edits(edits, window, cx);
+        }
+    }
+
+    /// Birkaç satırı birden değiştirir; hepsi tek adımda geri alınır, seçim yerinde kalır.
+    fn apply_edits(&mut self, edits: Vec<Edit>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || edits.is_empty() {
+            return;
+        }
+        let (content, selection) = text_edit::apply(&self.content, &edits, &self.selected_range);
+        self.record_edit(EditKind::Other, selection.start, selection.end);
+        self.content = content;
+        self.selected_range = selection;
+        self.marked_range = None;
+        self.completions = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(
+            text_edit::word_left(&self.content, self.cursor_offset()),
+            cx,
+        );
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(
+            text_edit::word_right(&self.content, self.cursor_offset()),
+            cx,
+        );
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(
+            text_edit::word_left(&self.content, self.cursor_offset()),
+            cx,
+        );
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(
+            text_edit::word_right(&self.content, self.cursor_offset()),
+            cx,
+        );
+    }
+
+    fn delete_word_left(
+        &mut self,
+        _: &DeleteWordLeft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_range.is_empty() {
+            let start = text_edit::word_left(&self.content, self.cursor_offset());
+            if start == self.cursor_offset() {
+                return;
+            }
+            self.select_to(start, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    // ---- Bul ve değiştir ----
+
+    /// ⌘F: çubuğu açar (açıksa arama kutusuna döner). Tek satırlık seçim aranan metin olur.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completions = None;
+        let selected = self.selected_text().filter(|text| !text.contains('\n'));
+        if self.find.is_none() {
+            let query = cx.new(|cx| TextInput::new("Bul", cx));
+            let replacement = cx.new(|cx| TextInput::new("Yerine yaz", cx));
+            let subscriptions = vec![
+                cx.subscribe_in(&query, window, |this, _, event, window, cx| match event {
+                    TextInputEvent::Submit => this.find_step(true, cx),
+                    TextInputEvent::Cancel => this.close_find_bar(window, cx),
+                }),
+                cx.subscribe_in(
+                    &replacement,
+                    window,
+                    |this, _, event, window, cx| match event {
+                        TextInputEvent::Submit => this.replace_current(window, cx),
+                        TextInputEvent::Cancel => this.close_find_bar(window, cx),
+                    },
+                ),
+                // Yazdıkça ilk eşleşmeye git.
+                cx.observe(&query, |this, query, cx| {
+                    let text = query.read(cx).text().to_string();
+                    if let Some(find) = &mut this.find
+                        && find.last_query != text
+                    {
+                        find.last_query = text;
+                        this.select_match_from(this.selected_range.start, cx);
+                        cx.notify();
+                    }
+                }),
+            ];
+            self.find = Some(FindBar {
+                query,
+                replacement,
+                last_query: String::new(),
+                _subscriptions: subscriptions,
+            });
+        }
+        if let Some(find) = &self.find {
+            let query = find.query.clone();
+            query.update(cx, |query, cx| {
+                if let Some(selected) = selected {
+                    query.set_text(selected, cx);
+                }
+                query.select_all_text(cx);
+            });
+            query.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_some() {
+            self.close_find_bar(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn find_matches(&self) -> Vec<Range<usize>> {
+        self.find
+            .as_ref()
+            .map(|find| text_edit::find_all(&self.content, &find.last_query))
+            .unwrap_or_default()
+    }
+
+    fn select_match(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.completions = None;
+        self.selected_range = range;
+        self.selection_reversed = false;
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    /// `offset`'ten sonraki ilk eşleşmeyi seçer; yoksa baştan devam eder.
+    fn select_match_from(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let matches = self.find_matches();
+        let next = matches
+            .iter()
+            .find(|range| range.start >= offset)
+            .or(matches.first());
+        if let Some(range) = next {
+            self.select_match(range.clone(), cx);
+        }
+    }
+
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if forward {
+            return self.select_match_from(self.selected_range.end, cx);
+        }
+        let matches = self.find_matches();
+        let previous = matches
+            .iter()
+            .rev()
+            .find(|range| range.end <= self.selected_range.start)
+            .or(matches.last());
+        if let Some(range) = previous {
+            self.select_match(range.clone(), cx);
+        }
+    }
+
+    /// Seçili eşleşmeyi değiştirip sonrakine geçer. Seçili olan bir eşleşme değilse yalnızca
+    /// sonrakini seçer: ne değişeceği önce görülsün.
+    fn replace_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let text = find.replacement.read(cx).text().to_string();
+        if !self.read_only && self.find_matches().contains(&self.selected_range) {
+            let range = self.selected_range.clone();
+            self.replace_range(range, &text, window, cx);
+        }
+        self.select_match_from(self.selected_range.end, cx);
+    }
+
+    fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = range.start + text.len();
+        self.record_edit(EditKind::Other, range.start, cursor);
+        self.content.replace_range(range, text);
+        self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_every(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.find_matches();
+        let (Some(find), false) = (&self.find, self.read_only || matches.is_empty()) else {
+            return;
+        };
+        let text = find.replacement.read(cx).text().to_string();
+        let mut content = self.content.clone();
+        for range in matches.iter().rev() {
+            content.replace_range(range.clone(), &text);
+        }
+        // Bütün metni tek değişiklik say: ⌘Z hepsini birden geri alır.
+        self.replace_range(0..self.content.len(), &content, window, cx);
+        self.select_match(0..0, cx);
+    }
+
+    fn render_find_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let find = self.find.as_ref()?;
+        let matches = self.find_matches();
+        let current = matches
+            .iter()
+            .position(|range| *range == self.selected_range);
+        let status = match (find.last_query.is_empty(), matches.len(), current) {
+            (true, ..) => String::new(),
+            (_, 0, _) => "Sonuç yok".into(),
+            (_, count, Some(ix)) => format!("{}/{count}", ix + 1),
+            (_, count, None) => format!("{count} sonuç"),
+        };
+        let button = |id: &'static str, label: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .h(px(26.))
+                .px_2()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .rounded_md()
+                .text_color(theme::text_muted())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                .tooltip(crate::tooltip::text_tooltip(tip))
+                .child(label)
+        };
+        Some(
+            div()
+                .key_context("FindBar")
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .bg(theme::bg_panel())
+                .border_b_1()
+                .border_color(theme::line())
+                .text_xs()
+                .child(div().flex_1().max_w(px(260.)).child(find.query.clone()))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_shrink_0()
+                        .text_color(theme::text_faint())
+                        .child(status),
+                )
+                .child(
+                    button("find-previous", "↑", "Önceki (⇧↵)")
+                        .on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))),
+                )
+                .child(
+                    button("find-next", "↓", "Sonraki (↵)")
+                        .on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))),
+                )
+                .when(!self.read_only, |bar| {
+                    bar.child(
+                        div()
+                            .flex_1()
+                            .max_w(px(260.))
+                            .child(find.replacement.clone()),
+                    )
+                    .child(
+                        button("replace-one", "Değiştir", "Seçili eşleşmeyi değiştir (↵)")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.replace_current(window, cx)),
+                            ),
+                    )
+                    .child(
+                        button("replace-all", "Tümü", "Bütün eşleşmeleri değiştir").on_click(
+                            cx.listener(|this, _, window, cx| this.replace_every(window, cx)),
+                        ),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    button("close-find", "×", "Kapat (Esc)").on_click(
+                        cx.listener(|this, _, window, cx| this.close_find_bar(window, cx)),
+                    ),
+                ),
+        )
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -1055,7 +1413,7 @@ impl Render for CodeEditor {
                 }
             }));
         }
-        div()
+        let editor = div()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
@@ -1084,11 +1442,20 @@ impl Render for CodeEditor {
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::close_completions))
             .on_action(cx.listener(Self::show_completions))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::outdent))
+            .on_action(cx.listener(Self::toggle_comment))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .bg(theme::bg_sunken())
             .font_family(theme::DATA_FONT)
             .text_size(px(crate::settings::editor_font_size()))
@@ -1105,7 +1472,19 @@ impl Render for CodeEditor {
                         editor: cx.entity(),
                     }),
             )
-            .children(self.render_completions(cx))
+            .children(self.render_completions(cx));
+        // Arama çubuğu editörün bağlamının dışında: oradaki ok ve Enter metne gitmesin.
+        div()
+            .key_context(FRAME)
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.find_step(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.find_step(false, cx)))
+            .on_action(cx.listener(Self::close_find))
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.render_find_bar(cx))
+            .child(editor)
     }
 }
 
@@ -1349,6 +1728,25 @@ impl Element for CodeElement {
 
         // Seçim: başlangıç ile bitiş arasındaki her satır için bir dikdörtgen.
         let mut selections = Vec::new();
+        // Arama sonuçları, seçimin altında. Aranan metin tek satırdır.
+        for range in editor.find_matches() {
+            let line = starts.partition_point(|start| *start <= range.start) - 1;
+            let Some(shaped) = lines.get(line) else {
+                continue;
+            };
+            let top = text_origin.y + px(line as f32 * crate::settings::editor_line_height());
+            let x = |offset: usize| text_origin.x + shaped.x_for_index(offset - starts[line]);
+            selections.push(fill(
+                Bounds::from_corners(
+                    point(x(range.start), top),
+                    point(
+                        x(range.end),
+                        top + px(crate::settings::editor_line_height()),
+                    ),
+                ),
+                theme::hover(),
+            ));
+        }
         if !editor.selected_range.is_empty() {
             let (start_line, start_col) = editor.line_col(editor.selected_range.start);
             let (end_line, end_col) = editor.line_col(editor.selected_range.end);

@@ -872,6 +872,13 @@ impl Sidebar {
             .collect()
     }
 
+    /// Ağaçta açılmış (şemaları yüklenmiş) bağlantılar.
+    pub fn is_open(&self, id: usize) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.id == id && matches!(node.schemas, LoadState::Loaded(_)))
+    }
+
     /// Kalıcı kimliğiyle bir bağlantı (açık sekmeleri geri yüklerken).
     pub fn connection_by_uid(&self, uid: &str) -> Option<(usize, ConnectionConfig)> {
         self.nodes

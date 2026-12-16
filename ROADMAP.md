@@ -93,6 +93,18 @@ bittiğinde ilgili satırı "Hazır olanlar" bölümüne taşıyın.
   gövdelerinin içindeki `;`'leri dikkate almaz.
 - **Kendiliğinden yenilenen ağaç:** SQL sekmesinde CREATE / ALTER / DROP çalışınca ağaç ve
   tamamlama listesi yenilenir; açık tablolar ve seçim korunur. Açık işlemde Commit beklenir.
+- **⌘P arama kutusu:** açık bağlantıların tabloları ve görünümleri, açık sekmeler ve
+  komutlar. Harfleri sırayla yazmak yeter (`ordit` → `order_items`), bağlantı ya da ortam adı
+  da eklenebilir (`orders prod`). `>` yalnızca komutları gösterir. Kapalı bağlantılara
+  kendiliğinden bağlanmaz. (`palette.rs`)
+- **Editör kısayolları:** ⌘/ yorum, Tab / ⇧Tab seçili satırları içeri/dışarı, ⌥← / ⌥→ kelime
+  kelime (⇧ ile seçer), ⌥⌫ kelime sil. Bul ve değiştir (⌘F, ⌘G, ⇧⌘G) bütün editörlerde;
+  büyük/küçük harf ayırmaz. (`text_edit.rs`)
+- **`.sql` dosyaları:** ⌘O aç, ⌘S kaydet, ⇧⌘S farklı kaydet. Yazılmamış değişiklik sekmede
+  nokta ile görünür, kapatırken sorulur. Dosya dışarıda değiştiyse üzerine yazmadan önce
+  sorulur; `\r\n` ve BOM korunur. En fazla 5 MB, UTF-8. (`sql_file.rs`)
+- **Yabancı anahtardan satıra gitme:** hücre seçiliyken ⌘↵, alttaki düğme ya da sağ tık
+  menüsü hedef tabloyu o satıra süzülmüş açar; çok sütunlu anahtarlarda da çalışır.
 - **İpuçları:** ağaçta kesilen uzun adların tamamı üzerine gelince görünür.
 - **İşlem kontrolü:** her SQL sekmesinin kendi oturumu vardır. "Otomatik commit"
   kapatılınca ilk ifadede işlem açılır, araç çubuğunda "İşlem açık · N ifade", Commit ve

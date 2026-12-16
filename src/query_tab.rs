@@ -15,6 +15,7 @@ use crate::copy_button::error_message;
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::QueryOutcome;
 use crate::db::pool::Pool;
+use crate::sql_file::SqlFile;
 use crate::storage::{self, HistoryEntry};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
@@ -150,6 +151,8 @@ pub struct QueryTab {
     /// Yapıyı değiştiren bir ifade çalıştı ama henüz haber verilmedi. Açık işlemde Commit'i
     /// bekler: o zamana kadar değişikliği diğer oturumlar görmez.
     schema_dirty: bool,
+    /// Sekmenin bağlı olduğu `.sql` dosyası.
+    file: Option<SqlFile>,
     pool: Pool,
     /// Editörün yükseklikteki payı (0..1) ve sürükleniyor mu; gövdenin yeri (oran için).
     /// Prod'da veriyi değiştiren ifadeler onay bekliyor; onaylandıysa bir sonraki başlatma
@@ -205,6 +208,7 @@ impl QueryTab {
             tx_open: false,
             tx_count: 0,
             schema_dirty: false,
+            file: None,
             pool: Pool::global(cx),
             pending_confirm: None,
             confirmed: false,
@@ -572,7 +576,8 @@ impl QueryTab {
                                     cx,
                                 ));
                             }
-                            DataGridEvent::SortRequested(_) => {}
+                            // Sorgu sonucunda sütunun hangi tablodan geldiği bilinmez.
+                            DataGridEvent::SortRequested(_) | DataGridEvent::FollowLink { .. } => {}
                         }),
                     );
                 Outcome::Rows(grid)
@@ -844,6 +849,27 @@ impl QueryTab {
                     )
                 }),
         )
+    }
+
+    pub fn file(&self) -> Option<&SqlFile> {
+        self.file.as_ref()
+    }
+
+    pub fn set_file(&mut self, file: Option<SqlFile>, cx: &mut Context<Self>) {
+        self.file = file;
+        cx.notify();
+    }
+
+    /// Dosyaya yazılmamış değişiklik var mı? Dosyası olmayan sekmede her zaman `false`.
+    pub fn has_unsaved_file(&self, cx: &App) -> bool {
+        self.file
+            .as_ref()
+            .is_some_and(|file| file.is_dirty(self.editor.read(cx).text()))
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.open_find(window, cx));
     }
 
     pub fn editor_text(&self, cx: &App) -> String {

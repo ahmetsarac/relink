@@ -27,8 +27,8 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, Task,
-    UniformListScrollHandle, Window, actions, anchored, canvas, deferred, div, point, px,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, UniformListScrollHandle, Window, actions, anchored, canvas, deferred, div, point, px,
     uniform_list,
 };
 
@@ -44,6 +44,7 @@ actions!(
         CopyWithHeaders,
         EditCell,
         OpenValueEditor,
+        FollowLink,
         MoveUp,
         MoveDown,
         MoveLeft,
@@ -69,6 +70,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-c", CopyWithHeaders, c),
         KeyBinding::new("enter", EditCell, c),
         KeyBinding::new("shift-enter", OpenValueEditor, c),
+        KeyBinding::new("cmd-enter", FollowLink, c),
         KeyBinding::new("up", MoveUp, c),
         KeyBinding::new("down", MoveDown, c),
         KeyBinding::new("left", MoveLeft, c),
@@ -130,6 +132,8 @@ pub enum DataGridEvent {
     /// Sona yaklaşıldı ve sonuç kesilmişti: grid'in sahibi sonraki partiyi getirsin
     /// (`offset` = şu anki satır sayısı) ve `append_rows` ile eklesin.
     LoadMore { offset: usize },
+    /// Yabancı anahtar sütunundaki hücrenin gösterdiği satır açılsın (⌘↵ ya da menü).
+    FollowLink { row: usize, column: usize },
 }
 
 /// Sona bu kadar satır kala sonraki parti istenir.
@@ -156,6 +160,8 @@ pub struct DataGrid {
     /// Sonraki parti yükleniyor; yükleme hatası.
     loading_more: bool,
     temporal: Vec<bool>,
+    /// Sütun bir yabancı anahtarsa bağlandığı tablonun adı.
+    links: Vec<Option<String>>,
     load_more_error: Option<String>,
     focus_handle: FocusHandle,
     /// Dikey kaydırma: uniform_list'in kendi tutamacı.
@@ -213,6 +219,7 @@ impl DataGrid {
             export_task: None,
             loading_more: false,
             temporal: Vec::new(),
+            links: Vec::new(),
             load_more_error: None,
             focus_handle: cx.focus_handle(),
             rows_scroll: UniformListScrollHandle::new(),
@@ -584,6 +591,34 @@ impl DataGrid {
         self
     }
 
+    /// Yabancı anahtar sütunları: hedef tablonun adı (menüde ve düğmede görünür).
+    pub fn with_links(mut self, links: Vec<Option<String>>) -> Self {
+        self.links = links;
+        self
+    }
+
+    /// Seçili hücre bir yabancı anahtardaysa hedef tablonun adı.
+    pub fn selected_link(&self) -> Option<&str> {
+        let (_, column) = self.selected?;
+        self.links.get(column)?.as_deref()
+    }
+
+    pub fn follow_link(&mut self, _: &FollowLink, _: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        if let (Some((row, column)), true) = (self.selected, self.selected_link().is_some()) {
+            cx.emit(DataGridEvent::FollowLink { row, column });
+        }
+    }
+
+    /// Hücredeki değer sayı mı (SQL'e tırnaksız yazılır)?
+    pub fn is_number(&self, row: usize, column: usize) -> bool {
+        row < self.total_rows()
+            && matches!(
+                self.shown(row, column),
+                Shown::Original(Value::Integer(_) | Value::Real(_) | Value::Numeric(_))
+            )
+    }
+
     /// Bu hücre düzenlenebilir mi (tablo düzenlenebilir, satır silinmek üzere değil)?
     pub fn can_edit(&self, row: usize) -> bool {
         self.editable && row < self.total_rows() && !self.deleted.contains(&row)
@@ -931,68 +966,79 @@ impl DataGrid {
         let position = self.context_menu?;
         let editable = self.editable;
         type Handler = Box<dyn Fn(&mut DataGrid, &mut Window, &mut Context<DataGrid>)>;
-        let mut entries: Vec<Option<(&'static str, &'static str, Handler)>> = vec![
+        let mut entries: Vec<Option<(SharedString, &'static str, Handler)>> = vec![
             Some((
-                "Kopyala",
+                "Kopyala".into(),
                 "⌘C",
                 Box::new(|g, _, cx| g.copy_selection(Format::Tsv, false, cx)),
             )),
             Some((
-                "Başlıklarla kopyala",
+                "Başlıklarla kopyala".into(),
                 "⇧⌘C",
                 Box::new(|g, _, cx| g.copy_selection(Format::Tsv, true, cx)),
             )),
             Some((
-                "CSV olarak kopyala",
+                "CSV olarak kopyala".into(),
                 "",
                 Box::new(|g, _, cx| g.copy_selection(Format::Csv, true, cx)),
             )),
             Some((
-                "JSON olarak kopyala",
+                "JSON olarak kopyala".into(),
                 "",
                 Box::new(|g, _, cx| g.copy_selection(Format::Json, true, cx)),
             )),
             Some((
-                "Markdown olarak kopyala",
+                "Markdown olarak kopyala".into(),
                 "",
                 Box::new(|g, _, cx| g.copy_selection(Format::Markdown, true, cx)),
             )),
             Some((
-                "INSERT olarak kopyala",
+                "INSERT olarak kopyala".into(),
                 "",
                 Box::new(|g, _, cx| g.copy_selection(Format::Insert, true, cx)),
             )),
             None,
             Some((
-                "Tümünü CSV dosyasına kaydet…",
+                "Tümünü CSV dosyasına kaydet…".into(),
                 "",
                 Box::new(|g, _, cx| g.export_to_file(Format::Csv, cx)),
             )),
             Some((
-                "Tümünü JSON dosyasına kaydet…",
+                "Tümünü JSON dosyasına kaydet…".into(),
                 "",
                 Box::new(|g, _, cx| g.export_to_file(Format::Json, cx)),
             )),
             Some((
-                "Tümünü SQL dosyasına kaydet…",
+                "Tümünü SQL dosyasına kaydet…".into(),
                 "",
                 Box::new(|g, _, cx| g.export_to_file(Format::Insert, cx)),
             )),
             None,
             Some((
-                "Düzenleyicide aç",
+                "Düzenleyicide aç".into(),
                 "⇧↵",
                 Box::new(|g, w, cx| g.open_value_editor(&OpenValueEditor, w, cx)),
             )),
         ];
+        if let Some(target) = self.selected_link() {
+            entries.insert(0, None);
+            entries.insert(
+                0,
+                Some((
+                    format!("İlgili kayda git → {target}").into(),
+                    "⌘↵",
+                    Box::new(|g, w, cx| g.follow_link(&FollowLink, w, cx)),
+                )),
+            );
+        }
         if editable {
             entries.push(Some((
-                "NULL yap",
+                "NULL yap".into(),
                 "",
                 Box::new(|g, _, cx| g.set_selected_null(cx)),
             )));
             entries.push(Some((
-                "Satırı sil / geri al",
+                "Satırı sil / geri al".into(),
                 "",
                 Box::new(|g, _, cx| g.toggle_delete_selected(cx)),
             )));

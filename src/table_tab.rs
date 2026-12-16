@@ -19,7 +19,7 @@ use crate::connection::ConnectionConfig;
 use crate::copy_button::{CopyButton, error_message};
 use crate::data_grid::{DataGrid, DataGridEvent};
 use crate::db::pool::Pool;
-use crate::db::{ColumnInfo, QueryOutcome, TableDetails};
+use crate::db::{ColumnInfo, ForeignLink, QueryOutcome, TableDetails};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme;
 use crate::value_editor::{ValueEditor, ValueEditorEvent};
@@ -44,6 +44,17 @@ enum State {
     Failed(String),
 }
 
+pub enum TableTabEvent {
+    /// Yabancı anahtarın gösterdiği satırı aç: hedef tablo, `filter` ile.
+    OpenRelated {
+        schema: String,
+        table: String,
+        filter: String,
+    },
+}
+
+impl gpui::EventEmitter<TableTabEvent> for TableTab {}
+
 pub struct TableTab {
     connection_id: usize,
     config: ConnectionConfig,
@@ -64,6 +75,7 @@ pub struct TableTab {
     columns: Vec<ColumnInfo>,
     /// Birincil anahtar sütunlarının sonuçtaki sıraları. Boşsa düzenleme kapalı.
     key_columns: Vec<usize>,
+    foreign_links: Vec<ForeignLink>,
     /// Kullanıcıya kısa bir bilgi: (mesaj, hata mı).
     notice: Option<(String, bool)>,
     save_task: Option<Task<()>>,
@@ -98,9 +110,11 @@ impl TableTab {
         config: ConnectionConfig,
         schema: String,
         table: String,
+        filter: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter_input = cx.new(|cx| TextInput::new("WHERE koşulu, örn. id > 10", cx));
+        let filter_input =
+            cx.new(|cx| TextInput::new("WHERE koşulu, örn. id > 10", cx).with_text(filter.clone()));
         let subscription = cx.subscribe(&filter_input, |this, _input, event, cx| match event {
             TextInputEvent::Submit => this.apply_filter(cx),
             TextInputEvent::Cancel => {}
@@ -111,7 +125,7 @@ impl TableTab {
             schema,
             table,
             filter_input,
-            applied_filter: String::new(),
+            applied_filter: filter,
             sort: None,
             state: State::Loading,
             last_run: None,
@@ -120,6 +134,7 @@ impl TableTab {
             _subscriptions: vec![subscription],
             columns: Vec::new(),
             key_columns: Vec::new(),
+            foreign_links: Vec::new(),
             notice: None,
             save_task: None,
             more_task: None,
@@ -148,6 +163,66 @@ impl TableTab {
     pub fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.filter_input.focus_handle(cx);
         window.focus(&focus, cx);
+    }
+
+    /// Filtreyi dışarıdan verir (ilgili kayda gidince). Kaydedilmemiş değişiklik varsa
+    /// dokunmaz: yeniden yükleme onları kaybettirirdi.
+    pub fn show_filtered(&mut self, filter: String, cx: &mut Context<Self>) {
+        if self.pending_count(cx) == 0 {
+            self.filter_input
+                .update(cx, |input, cx| input.set_text(filter, cx));
+            self.mode = Mode::Data;
+            self.apply_filter(cx);
+        } else {
+            self.notice = Some((
+                "İlgili kayda gidilemedi: önce buradaki değişiklikleri kaydedin ya da vazgeçin."
+                    .to_string(),
+                true,
+            ));
+            cx.notify();
+        }
+    }
+
+    /// Yabancı anahtar hücresinin gösterdiği satırı açtırır.
+    fn follow_link(&mut self, row: usize, column: usize, cx: &mut Context<Self>) {
+        let Some(grid) = self.grid() else {
+            return;
+        };
+        let grid = grid.read(cx);
+        let names = grid.column_names();
+        let Some(link) = names
+            .get(column)
+            .and_then(|name| find_link(&self.foreign_links, name))
+            .cloned()
+        else {
+            return;
+        };
+        // Birden çok sütunlu anahtarda hepsinin değeri gerekir.
+        let mut conditions = Vec::new();
+        for (source, target) in link.columns.iter().zip(&link.target_columns) {
+            let value = names
+                .iter()
+                .position(|name| name == source)
+                .and_then(|ix| Some((ix, grid.cell_value(row, ix)??)));
+            let Some((ix, value)) = value else {
+                self.notice = Some((
+                    format!("{source} boş (NULL): bağlı olduğu bir kayıt yok."),
+                    true,
+                ));
+                cx.notify();
+                return;
+            };
+            conditions.push(format!(
+                "{} = {}",
+                crate::db::quote_name(&self.config.kind, target),
+                crate::db::sql_literal(&self.config.kind, &value, grid.is_number(row, ix)),
+            ));
+        }
+        cx.emit(TableTabEvent::OpenRelated {
+            schema: link.target_schema,
+            table: link.target_table,
+            filter: conditions.join(" AND "),
+        });
     }
 
     fn clear_filter(&mut self, cx: &mut Context<Self>) {
@@ -248,7 +323,27 @@ impl TableTab {
                 }
                 this.state = match result {
                     Ok((details, QueryOutcome::Rows { result, truncated })) => {
-                        let TableDetails { columns, .. } = details;
+                        let TableDetails {
+                            columns,
+                            foreign_keys,
+                            ..
+                        } = details;
+                        this.foreign_links = foreign_keys
+                            .into_iter()
+                            .map(|key| key.link)
+                            .filter(|link| {
+                                !link.columns.is_empty()
+                                    && link.columns.len() == link.target_columns.len()
+                            })
+                            .collect();
+                        let links = result
+                            .columns
+                            .iter()
+                            .map(|name| {
+                                find_link(&this.foreign_links, name)
+                                    .map(|link| link.target_table.clone())
+                            })
+                            .collect();
                         // Birincil anahtar sütunlarının hepsi sonuçta olmalı (SELECT * ile olur).
                         let key_columns: Vec<usize> = columns
                             .iter()
@@ -299,7 +394,8 @@ impl TableTab {
                                 .sortable(sorted_column)
                                 .editable(editable)
                                 .with_export_target(export_name, quote)
-                                .with_temporal_columns(temporal);
+                                .with_temporal_columns(temporal)
+                                .with_links(links);
                             match widths {
                                 Some(widths) => grid.with_column_widths(widths),
                                 None => grid,
@@ -314,6 +410,9 @@ impl TableTab {
                                     this.open_value_editor(*row, *column, cx)
                                 }
                                 DataGridEvent::LoadMore { offset } => this.load_more(*offset, cx),
+                                DataGridEvent::FollowLink { row, column } => {
+                                    this.follow_link(*row, *column, cx)
+                                }
                             }),
                             // Grid'de bir şey değişince (bekleyen değişiklik sayısı) araç
                             // çubuğu da yeniden çizilsin.
@@ -640,6 +739,21 @@ impl TableTab {
                 );
         }
 
+        // Seçili hücre bir yabancı anahtarsa: gösterdiği satıra git.
+        if let Some(target) = grid.read(cx).selected_link() {
+            let follow = grid_for(grid);
+            bar = bar.child(
+                toolbar_button("follow-link", format!("→ {target} ⌘↵"))
+                    .text_color(theme::accent())
+                    .tooltip(crate::tooltip::text_tooltip("İlgili kayda git"))
+                    .on_click(move |_, window, cx| {
+                        follow.update(cx, |grid, cx| {
+                            grid.follow_link(&crate::data_grid::FollowLink, window, cx)
+                        })
+                    }),
+            );
+        }
+
         bar = bar
             .child(div().flex_1())
             .children(self.notice.as_ref().map(|(text, error)| {
@@ -884,7 +998,18 @@ impl TableTab {
     }
 }
 
-fn toolbar_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+/// Sütunun içinde olduğu yabancı anahtar. Birden çoksa en az sütunlu olan (en doğrudan).
+fn find_link<'a>(links: &'a [ForeignLink], column: &str) -> Option<&'a ForeignLink> {
+    links
+        .iter()
+        .filter(|link| link.columns.iter().any(|name| name == column))
+        .min_by_key(|link| link.columns.len())
+}
+
+fn toolbar_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(28.))
@@ -898,7 +1023,7 @@ fn toolbar_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui:
         .text_xs()
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
-        .child(label)
+        .child(label.into())
 }
 
 impl Render for TableTab {
