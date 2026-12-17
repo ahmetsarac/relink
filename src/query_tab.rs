@@ -131,6 +131,8 @@ pub struct QueryTab {
     /// Son çalıştırmanın sonuçları (script'te ifade başına bir tane) ve görünen.
     results: Vec<RunResult>,
     selected_result: usize,
+    /// Birden çok sonuç alt alta mı (yoksa sekmelerde mi) gösterilir.
+    stacked: bool,
     more_task: Option<Task<()>>,
     /// Açık geçmiş paneli.
     history: Option<HistoryPanel>,
@@ -197,6 +199,7 @@ impl QueryTab {
             catalog_task: None,
             results: Vec::new(),
             selected_result: 0,
+            stacked: true,
             more_task: None,
             history: None,
             history_task: None,
@@ -255,11 +258,18 @@ impl QueryTab {
         &self.editor
     }
 
-    /// Seçimi ya da imleçteki ifadeyi arka planda çalıştırır.
+    /// Seçimi ya da imleçteki ifadeyi arka planda çalıştırır. Seçimde birden çok ifade
+    /// varsa her biri ayrı çalışır ve ayrı bir sonuç olur.
     pub fn run(&mut self, cx: &mut Context<Self>) {
-        if let Some(sql) = self.editor.read(cx).sql_to_run() {
-            self.start(vec![sql], cx);
-        }
+        let editor = self.editor.read(cx);
+        let Some(sql) = editor.sql_to_run() else {
+            return;
+        };
+        let statements: Vec<String> = crate::code_editor::split_statements(&sql, editor.is_tsql())
+            .into_iter()
+            .map(|range| sql[range].trim().to_string())
+            .collect();
+        self.start(statements, cx);
     }
 
     /// ⇧⌘↵: editördeki (ya da seçili) tüm ifadeleri sırayla çalıştırır. Bir ifade hata
@@ -783,40 +793,62 @@ impl QueryTab {
             })
     }
 
-    /// Birden çok sonuç varsa üstte sekmeler: "1 · 12 satır", "2 · hata"...
-    fn render_result_tabs(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        if self.results.len() < 2 {
+    /// Gösterilecek sonuç sayısı: bitenler ve varsa çalışan ifade.
+    fn result_count(&self) -> usize {
+        self.results.len() + usize::from(matches!(self.outcome, Outcome::Running))
+    }
+
+    /// Sonuçlar alt alta mı gösteriliyor (birden çok sonuç varken)?
+    fn showing_stacked(&self) -> bool {
+        self.stacked && self.result_count() >= 2
+    }
+
+    /// Bir sonucun kısa etiketi ve rengi: "12 satır", "hata"...
+    fn result_label(outcome: &Outcome, cx: &App) -> (String, gpui::Rgba) {
+        match outcome {
+            Outcome::Rows(grid) => (
+                format!("{} satır", grid.read(cx).row_count()),
+                theme::text(),
+            ),
+            Outcome::Affected(count) => (format!("{count} etkilendi"), theme::text_muted()),
+            Outcome::Failed(_) => ("hata".to_string(), theme::danger()),
+            Outcome::Cancelled(_) => ("durduruldu".to_string(), theme::text_muted()),
+            Outcome::Message(text) => (text.clone(), theme::text_muted()),
+            Outcome::Running => ("çalışıyor…".to_string(), theme::text_faint()),
+            Outcome::Empty => (String::new(), theme::text_muted()),
+        }
+    }
+
+    /// Birden çok sonuç varsa üstte bir çubuk: sekmeler ("1 · 12 satır", "2 · hata"...) ya da
+    /// alt alta görünümde sonuç sayısı; sağda görünüm düğmesi.
+    fn render_result_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        if self.result_count() < 2 {
             return None;
         }
         let running = matches!(self.outcome, Outcome::Running);
-        Some(
-            div()
-                .id("result-tabs")
-                .flex_shrink_0()
-                .h(px(30.))
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .overflow_x_scroll()
-                .border_b_1()
-                .border_color(theme::line())
-                .bg(theme::bg_panel())
-                .children(self.results.iter().enumerate().map(|(ix, result)| {
-                    let (label, color) = match &result.outcome {
-                        Outcome::Rows(grid) => (
-                            format!("{} satır", grid.read(cx).row_count()),
-                            theme::text(),
-                        ),
-                        Outcome::Affected(count) => {
-                            (format!("{count} etkilendi"), theme::text_muted())
-                        }
-                        Outcome::Failed(_) => ("hata".to_string(), theme::danger()),
-                        Outcome::Cancelled(_) => ("durduruldu".to_string(), theme::text_muted()),
-                        Outcome::Message(text) => (text.clone(), theme::text_muted()),
-                        _ => (String::new(), theme::text_muted()),
-                    };
+        let stacked = self.stacked;
+        let tabs = div()
+            .id("result-tabs")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .overflow_x_scroll()
+            .when(stacked, |bar| {
+                bar.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!("{} sonuç", self.result_count())),
+                )
+            })
+            .when(!stacked, |bar| {
+                bar.children(self.results.iter().enumerate().map(|(ix, result)| {
+                    let (label, color) = Self::result_label(&result.outcome, cx);
                     let active = ix == self.selected_result && !running;
                     div()
                         .id(("result-tab", ix))
@@ -847,8 +879,158 @@ impl QueryTab {
                             .text_color(theme::text_faint())
                             .child(format!("{}. ifade çalışıyor…", self.results.len() + 1)),
                     )
-                }),
+                })
+            });
+        let mode = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .h(px(20.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .text_color(if on {
+                    theme::text()
+                } else {
+                    theme::text_muted()
+                })
+                .when(on, |button| button.bg(theme::bg_raised()))
+                .hover(|button| button.bg(theme::hover()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.stacked = id == "layout-stacked";
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme::line())
+                .bg(theme::bg_panel())
+                .child(tabs)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .child(mode("layout-tabs", "Sekmeler", !stacked))
+                        .child(mode("layout-stacked", "Alt alta", stacked)),
+                ),
         )
+    }
+
+    /// Tüm sonuçlar alt alta, her biri kendi başlığıyla. Alana sığarlarsa eşit bölüşürler;
+    /// sığmazlarsa her panel sabit yükseklikte olur ve alan kendi içinde kayar.
+    fn render_stacked(&self, cx: &Context<Self>) -> AnyElement {
+        /// Bir panelin en az yüksekliği (başlık + birkaç satır).
+        const MIN_PANEL: f32 = 240.;
+        let running = matches!(self.outcome, Outcome::Running);
+        let count = self.result_count();
+        let area = self.body_bounds.get().size.height * (1. - self.editor_share) - px(34.);
+        let fits = area / count as f32 >= px(MIN_PANEL);
+        let panel = move |ix: usize| {
+            div()
+                .id(("result-panel", ix))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .when(ix + 1 < count, |panel| {
+                    panel.border_b_1().border_color(theme::line())
+                })
+                .when(fits, |panel| panel.flex_1().min_h_0())
+                .when(!fits, |panel| panel.h(px(MIN_PANEL)).flex_shrink_0())
+        };
+        let header = |ix: usize, label: String, color: gpui::Rgba, sql: &str| {
+            let first_line = sql.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+            div()
+                .id(("result-panel-header", ix))
+                .flex_shrink_0()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .bg(theme::bg_panel())
+                .border_b_1()
+                .border_color(theme::line())
+                .tooltip(crate::tooltip::text_tooltip(sql.to_string()))
+                .child(
+                    div()
+                        .text_color(theme::text_faint())
+                        .child(format!("{}", ix + 1)),
+                )
+                .child(div().flex_shrink_0().text_color(color).child(label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(theme::text_faint())
+                        .child(first_line.trim().to_string()),
+                )
+        };
+        div()
+            .id("stacked-results")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .children(self.results.iter().enumerate().map(|(ix, result)| {
+                let (label, color) = Self::result_label(&result.outcome, cx);
+                let body = div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(Self::render_outcome(&result.outcome, ix));
+                // Tekerlek önce ızgarayı kaydırır; ızgara kenara dayanınca (ya da yana
+                // kaydırılıyorsa hiç) dıştaki liste kaymaz / kayar.
+                let body = match &result.outcome {
+                    Outcome::Rows(grid) => {
+                        let grid = grid.clone();
+                        body.on_scroll(move |event, window, cx| {
+                            let delta = event.delta.pixel_delta(window.line_height());
+                            let sideways = delta.x.abs() > delta.y.abs();
+                            if sideways || grid.read(cx).can_scroll_rows(delta.y < px(0.)) {
+                                cx.stop_propagation();
+                            }
+                        })
+                    }
+                    _ => body,
+                };
+                panel(ix)
+                    .child(header(ix, label, color, &result.sql))
+                    .child(body)
+            }))
+            .when(running, |list| {
+                let ix = self.results.len();
+                list.child(
+                    panel(ix)
+                        .child(header(
+                            ix,
+                            "çalışıyor…".to_string(),
+                            theme::text_faint(),
+                            "",
+                        ))
+                        .child(Self::render_outcome(&Outcome::Running, ix)),
+                )
+            })
+            .into_any_element()
     }
 
     pub fn file(&self) -> Option<&SqlFile> {
@@ -1320,10 +1502,11 @@ impl QueryTab {
             )
     }
 
-    fn render_outcome(&self) -> AnyElement {
+    /// Tek bir sonucun gövdesi. `ix`: alt alta görünümde kaçıncı panel (öğe kimlikleri için).
+    fn render_outcome(outcome: &Outcome, ix: usize) -> AnyElement {
         let message =
             |text: String, color| div().p_3().text_color(color).child(text).into_any_element();
-        match &self.outcome {
+        match outcome {
             Outcome::Empty => message(
                 "Sonuçlar burada görünecek. Seçili metin varsa yalnızca o çalışır.".to_string(),
                 theme::text_faint(),
@@ -1334,7 +1517,7 @@ impl QueryTab {
             }
             Outcome::Failed(error) => div()
                 .p_3()
-                .child(error_message("copy-query-error", error))
+                .child(error_message(("copy-query-error", ix), error))
                 .into_any_element(),
             Outcome::Message(text) => message(text.clone(), theme::text_muted()),
             Outcome::Cancelled(reason) => {
@@ -1413,8 +1596,12 @@ impl Render for QueryTab {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .children(self.render_result_tabs(cx))
-                            .child(self.render_outcome()),
+                            .children(self.render_result_bar(cx))
+                            .child(if self.showing_stacked() {
+                                self.render_stacked(cx)
+                            } else {
+                                Self::render_outcome(&self.outcome, 0)
+                            }),
                     ),
             )
             .children(self.render_history(cx))

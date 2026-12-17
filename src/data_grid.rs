@@ -302,6 +302,22 @@ impl DataGrid {
         self.result.rows.len()
     }
 
+    /// Satırlar bu yönde (`down`: aşağı) daha kayabilir mi? Izgarayı içeren bir kaydırma
+    /// alanı (alt alta sonuçlar) tekerleği ızgara kenara dayanınca devralır.
+    pub fn can_scroll_rows(&self, down: bool) -> bool {
+        let state = self.rows_scroll.0.borrow();
+        let (offset, max) = (
+            state.base_handle.offset().y,
+            state.base_handle.max_offset().y,
+        );
+        // gpui'de kaydırma payı negatiftir: en üstte 0, en altta -max.
+        if down {
+            offset > -max + px(0.5)
+        } else {
+            offset < px(-0.5)
+        }
+    }
+
     fn base_rows(&self) -> usize {
         self.result.rows.len()
     }
